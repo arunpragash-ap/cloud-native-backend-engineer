@@ -36,6 +36,25 @@ class Warehouse(Input):
         return sorted({region.lower() for region in values})
 
 
+class AllocationRules(Input):
+    allow_split: bool
+    max_legs: int = Field(ge=1, le=10)
+    region_fallback: bool
+
+
+@router.put("/allocation-rules")
+async def update_allocation_rules(org_id: UUID, body: AllocationRules, request: Request,
+                                  actor: Principal = Depends(require(Action.CATALOG_MANAGE))):
+    tenant(actor, org_id)
+    async with request.app.state.db.connection() as db:
+        result = await db.execute("""UPDATE fulfillment.organizations
+            SET allow_split=%s,max_legs=%s,region_fallback=%s WHERE id=%s""",
+            (body.allow_split, body.max_legs, body.region_fallback, org_id))
+        if not result.rowcount:
+            raise HTTPException(404, "Organization unavailable")
+    return body
+
+
 class Adjustment(Input):
     delta: int = Field(strict=True, ge=-2147483647, le=2147483647)
     reason: Label

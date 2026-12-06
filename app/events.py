@@ -115,6 +115,8 @@ def canonical(event):
             return {"channel": payload["channel"], "order_id": str(event["order_id"])}
         if event["schema_version"] == 2:
             return {"channel": payload["sales_channel"], "order_id": str(event["order_id"])}
+    elif event["event_type"] == "InventoryReserved" and event["schema_version"] == 2:
+        return payload
     elif event["event_type"] in ROUTES and event["schema_version"] == 1:
         return payload
     raise ValueError("Unsupported event schema")

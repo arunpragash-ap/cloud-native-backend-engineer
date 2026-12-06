@@ -26,6 +26,9 @@ async def seed_channel_orders():
                           lines=[{"sku_id": fixture("north-sku-3"), "quantity": 2, "unit_price_minor": 1250}])
         await ingest(db, fixture("north"), "storefront", body, "demo-reservation-001", "seed-reservation-001")
 
+        split = Submission(external_order_id="demo-split-001", delivery_region="central", currency="USD",
+                           lines=[{"sku_id": fixture("north-split-sku"), "quantity": 4, "unit_price_minor": 1250}])
+        await ingest(db, fixture("north"), "storefront", split, "demo-split-001", "seed-split-001")
 
 def main():
     hasher = PasswordHasher()
@@ -41,7 +44,7 @@ def main():
                     (id,organization_id,name,address,regions,priority) VALUES (%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (id) DO UPDATE SET address=excluded.address, regions=excluded.regions,
                     priority=excluded.priority WHERE w.address IS NULL""",
-                    (fixture(name), org_id, name, f"{index + 1} Demo Way", [org, "central"], index + 1))
+                    (fixture(name), org_id, name, f"{index + 1} Demo Way", [org, "central"] if index < 2 else [org, "outer"], index + 1))
             for index in range(product_count):
                 code = f"DEMO-{index + 1:03d}"
                 product_id = fixture(f"{org}-product-{index}")
@@ -60,6 +63,18 @@ def main():
                         (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
                         SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
                                (org_id, warehouse_id, sku_id, 10 + slot + index))
+        north, split_sku = fixture("north"), fixture("north-split-sku")
+        db.execute("""INSERT INTO fulfillment.skus (organization_id,id,product_id,code)
+            VALUES (%s,%s,%s,'DEMO-SPLIT') ON CONFLICT DO NOTHING""",
+                   (north, split_sku, fixture("north-product-0")))
+        for warehouse in ("north-a", "north-b"):
+            db.execute("""WITH opened AS (
+                INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
+                VALUES (%s,%s,%s,2) ON CONFLICT DO NOTHING RETURNING *
+            ) INSERT INTO fulfillment.stock_movements
+                (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
+                SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
+                       (north, fixture(warehouse), split_sku))
         for user, role, org in (("super", "super_admin", None), ("admin", "organization_admin", "north"),
                                 ("manager", "warehouse_manager", "north"),
                                 ("south-admin", "organization_admin", "south"),

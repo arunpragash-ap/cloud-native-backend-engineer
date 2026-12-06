@@ -20,7 +20,9 @@ def log(event, level="info", **fields):
 
 def pool():
     return AsyncConnectionPool(os.environ["DATABASE_URL"], open=False, min_size=0,
-                               max_size=4, timeout=2, kwargs={"connect_timeout": 2})
+                               max_size=4, timeout=2, kwargs={"connect_timeout": 2, "keepalives_idle": 15,
+                                            "keepalives_interval": 5, "keepalives_count": 3,
+                                            "options": "-c idle_in_transaction_session_timeout=15000"})
 
 
 async def database_check(db):

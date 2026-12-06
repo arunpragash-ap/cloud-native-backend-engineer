@@ -81,7 +81,7 @@ Migration 007 validates existing order statuses. If a development database conta
 
 ## Outbox and event delivery
 
-Order events carry identifiers and small versioned facts. Consumers read durable order state and check prerequisites. The audit worker converts OrderCreated v1 (`channel`) and v2 (`sales_channel`) to the same receipt shape. The reservation worker consumes OrderCreated and reserves every line at one eligible warehouse. A failed allocation records a reason and leaves stock untouched. Each event advances the aggregate version in the business transaction. Commands carry a stable business key and target exactly one queue. Global maintenance commands can omit tenant and order; the database deduplicates NULL tenant keys too.
+Order events carry identifiers and small versioned facts. Consumers read durable order state and check prerequisites. The audit worker converts OrderCreated v1 (`channel`) and v2 (`sales_channel`) to the same receipt shape. The reservation worker consumes OrderCreated and reserves all lines across an eligible allocation. A failed allocation records a reason and leaves stock untouched. Each event advances the aggregate version in the business transaction. Commands carry a stable business key and target exactly one queue. Global maintenance commands can omit tenant and order; the database deduplicates NULL tenant keys too.
 
 Publishers lease work using SKIP LOCKED and mark a routed message published after confirmation. A crash in between can duplicate delivery. The audit consumer records each message once in its database transaction. Each consumer has separate retry and deferral queues per delay step (1, 4 and 16 seconds), each with a fixed TTL and a dead-letter route directly back to that consumer. Deferrals have their own count and 120-second age budget. Exhaustion records prerequisite_missing. Daily retention deletes confirmed rows older than seven days; pending work stays available. Traceparent is reserved for Task 13. See the [AWS cost decision and IAM setup](infra/aws/README.md).
 
@@ -90,4 +90,12 @@ Publishers lease work using SKIP LOCKED and mark a routed message published afte
 
 The reservation worker locks the order, then eligible warehouses and inventory rows in deterministic order. The receipt, stock balances, holds, movement ledger, order status and result event share one PostgreSQL transaction. The worker acknowledges RabbitMQ after commit. Reprocessing an order that has already advanced leaves its committed reservation intact.
 
-The Compose CI workflow kills a worker before the order transition and again in a separate run after commit but before acknowledgement. A second worker confirms broker redelivery. Both runs start with five units and finish with three available, two reserved, one reservation and one movement.
+The Compose CI workflow kills a worker after the first leg of a split and verifies rollback. It also kills a worker before the order transition and again in a separate run after commit but before acknowledgement. A second worker confirms broker redelivery. Both single-warehouse runs start with five units and finish with three available, two reserved, one reservation and one movement.
+
+## Allocation rules
+
+An organization admin can set `allow_split`, `max_legs` (1–10), and `region_fallback` with `PUT /organizations/{org_id}/allocation-rules`. Defaults are splitting enabled, three legs, and fallback disabled. The planner tries the requested region first and prefers a single warehouse. Splits consume stock in priority order with warehouse ID as the tie breaker. The split heuristic does not search all possible warehouse combinations. Opt-in fallback adds active warehouses outside the requested region when the local plan cannot fill the order.
+
+Order details expose each warehouse leg, its amount in minor units, and its allocation attempt version. A new attempt needs the current order version and a pending order with no active or committed holds. Released holds remain as history. Failed allocation records `unsupported_region`, `no_active_warehouse`, or `insufficient_stock`.
+
+Start the publisher and worker before seeding and wait for their asynchronous processing before inspecting demo orders. On a fresh database, `demo-split-001` allocates four units of `DEMO-SPLIT` across North A and North B at 2500 USD minor units per leg. Only those two warehouses carry this SKU.

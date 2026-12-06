@@ -93,6 +93,7 @@ async def submit(org_id: UUID, channel: Channel, body: Submission, request: Requ
 async def detail(org_id: UUID, order_id: UUID, request: Request, actor: Principal = Depends(require(Action.ORDER_READ))):
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
+        await db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         async with db.cursor(row_factory=dict_row) as cur:
             await cur.execute("""SELECT id,channel,external_order_id,status,failure_reason,version,delivery_region,currency,total_minor
                 FROM fulfillment.orders WHERE organization_id=%s AND id=%s""", (org_id, order_id))
@@ -101,4 +102,8 @@ async def detail(org_id: UUID, order_id: UUID, request: Request, actor: Principa
                 raise HTTPException(404, "Order unavailable")
             await cur.execute("""SELECT sku_id,quantity,unit_price_minor FROM fulfillment.order_lines
                 WHERE organization_id=%s AND order_id=%s ORDER BY sku_id""", (org_id, order_id))
-            return {**order, "lines": await cur.fetchall()}
+            lines = await cur.fetchall()
+            await cur.execute("""SELECT warehouse_id,amount_minor,attempt_version FROM fulfillment.allocation_legs
+                WHERE organization_id=%s AND order_id=%s ORDER BY attempt_version,warehouse_id""",
+                (org_id, order_id))
+            return {**order, "lines": lines, "allocation_legs": await cur.fetchall()}
