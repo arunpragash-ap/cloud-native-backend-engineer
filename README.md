@@ -81,6 +81,13 @@ Migration 007 validates existing order statuses. If a development database conta
 
 ## Outbox and event delivery
 
-Order events carry identifiers and small versioned facts. Consumers read durable order state and check prerequisites. The audit worker converts OrderCreated v1 (`channel`) and v2 (`sales_channel`) to the same receipt shape. Reservation has its own queue for the next milestone. Each event advances the aggregate version in the business transaction. Commands carry a stable business key and target exactly one queue. Global maintenance commands can omit tenant and order; the database deduplicates NULL tenant keys too.
+Order events carry identifiers and small versioned facts. Consumers read durable order state and check prerequisites. The audit worker converts OrderCreated v1 (`channel`) and v2 (`sales_channel`) to the same receipt shape. The reservation worker consumes OrderCreated and reserves every line at one eligible warehouse. A failed allocation records a reason and leaves stock untouched. Each event advances the aggregate version in the business transaction. Commands carry a stable business key and target exactly one queue. Global maintenance commands can omit tenant and order; the database deduplicates NULL tenant keys too.
 
 Publishers lease work using SKIP LOCKED and mark a routed message published after confirmation. A crash in between can duplicate delivery. The audit consumer records each message once in its database transaction. Each consumer has separate retry and deferral queues per delay step (1, 4 and 16 seconds), each with a fixed TTL and a dead-letter route directly back to that consumer. Deferrals have their own count and 120-second age budget. Exhaustion records prerequisite_missing. Daily retention deletes confirmed rows older than seven days; pending work stays available. Traceparent is reserved for Task 13. See the [AWS cost decision and IAM setup](infra/aws/README.md).
+
+
+## Reservation crash recovery
+
+The reservation worker locks the order, then eligible warehouses and inventory rows in deterministic order. The receipt, stock balances, holds, movement ledger, order status and result event share one PostgreSQL transaction. The worker acknowledges RabbitMQ after commit. Reprocessing an order that has already advanced leaves its committed reservation intact.
+
+The Compose CI workflow kills a worker before the order transition and again in a separate run after commit but before acknowledgement. A second worker confirms broker redelivery. Both runs start with five units and finish with three available, two reserved, one reservation and one movement.

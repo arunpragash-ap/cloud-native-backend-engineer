@@ -94,7 +94,7 @@ async def detail(org_id: UUID, order_id: UUID, request: Request, actor: Principa
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
         async with db.cursor(row_factory=dict_row) as cur:
-            await cur.execute("""SELECT id,channel,external_order_id,status,version,delivery_region,currency,total_minor
+            await cur.execute("""SELECT id,channel,external_order_id,status,failure_reason,version,delivery_region,currency,total_minor
                 FROM fulfillment.orders WHERE organization_id=%s AND id=%s""", (org_id, order_id))
             order = await cur.fetchone()
             if not order:

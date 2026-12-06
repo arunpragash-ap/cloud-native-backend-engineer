@@ -26,6 +26,11 @@ jobs:
           docker compose stop publisher
           docker compose exec -T api python -m tests.publisher_recovery
           docker compose up -d --wait --wait-timeout 90 publisher
+      - name: Verify reservation rollback and duplicate delivery after worker death
+        run: |
+          docker compose stop worker
+          docker compose exec -T api python -m tests.reservation_recovery
+          docker compose up -d --wait --wait-timeout 90 worker
       - name: Verify health during database loss and stalled event loops
         run: |
           docker compose exec -T api python -m tests.live_health healthy

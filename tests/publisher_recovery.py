@@ -14,8 +14,9 @@ from app.common import pool
 from app.seed import fixture
 
 
-async def crash():
-    os.kill(os.getpid(), signal.SIGKILL)
+async def crash(event_id):
+    if str(event_id) == sys.argv[2]:
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 async def verify():
@@ -24,7 +25,7 @@ async def verify():
     broker = await aio_pika.connect(os.environ["BROKER_URL"])
     channel = await broker.channel(on_return_raises=True)
     try:
-        if sys.argv[1:] == ["child"]:
+        if sys.argv[1:2] == ["child"]:
             while True:
                 await events.publish_one(db, channel, after_confirm=crash)
                 await asyncio.sleep(.05)
@@ -41,7 +42,11 @@ async def verify():
                 "quantity":1,"unit_price_minor":100}]})
             r.raise_for_status()
             order = r.json()["order_id"]
-        child = await asyncio.create_subprocess_exec(sys.executable, "-m", "tests.publisher_recovery", "child")
+        async with db.connection() as conn:
+            target_id, = await (await conn.execute("""SELECT event_id FROM fulfillment.outbox
+                WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "tests.publisher_recovery", "child", str(target_id))
         assert await asyncio.wait_for(child.wait(), 10) == -signal.SIGKILL
         first = await observer.get(timeout=3)
         await first.ack()
@@ -50,7 +55,13 @@ async def verify():
                                             (first.message_id,))).fetchone()
             assert row[0] is None and row[1] is not None
         async with asyncio.timeout(20):
-            while not await events.publish_one(db, channel):
+            while True:
+                await events.publish_one(db, channel)
+                async with db.connection() as conn:
+                    published_at, = await (await conn.execute("""SELECT published_at
+                        FROM fulfillment.outbox WHERE event_id=%s""", (target_id,))).fetchone()
+                if published_at:
+                    break
                 await asyncio.sleep(.2)
         duplicate = await observer.get(timeout=3)
         assert duplicate.message_id == first.message_id
@@ -58,19 +69,31 @@ async def verify():
         async with asyncio.timeout(5):
             while True:
                 async with db.connection() as conn:
-                    n, = await (await conn.execute("SELECT count(*) FROM fulfillment.event_receipts WHERE event_id=%s",
-                                                   (first.message_id,))).fetchone()
+                    n, = await (await conn.execute("SELECT count(*) FROM fulfillment.event_receipts WHERE event_id=%s AND consumer=%s",
+                                                   (first.message_id, events.AUDIT))).fetchone()
                 if n == 1:
                     break
                 await asyncio.sleep(.1)
 
-        # Deliver v3 before v2 to audit alone. A valid v2 unblocks v3 on its first deferral.
+        # Publish the reservation result before injecting the audit-only sequence.
+        async with asyncio.timeout(8):
+            while True:
+                await events.publish_one(db, channel)
+                async with db.connection() as conn:
+                    result = await (await conn.execute("""SELECT 1 FROM fulfillment.event_receipts
+                        WHERE order_id=%s AND consumer=%s AND order_version=2""",
+                                                       (order, events.AUDIT))).fetchone()
+                if result:
+                    break
+                await asyncio.sleep(.1)
+
+        # Deliver v4 before v3 to audit alone. A valid v3 unblocks v4.
         async with db.connection() as conn:
-            await conn.execute("UPDATE fulfillment.orders SET version=3 WHERE id=%s",(order,))
+            await conn.execute("UPDATE fulfillment.orders SET version=4 WHERE id=%s",(order,))
         envelope = json.loads(first.body)
         envelope.update(event_type="ShipmentCreated",schema_version=1,payload={"leg":"test"})
         ids = {}
-        for version in (3,2):
+        for version in (4,3):
             ids[version] = str(uuid4())
             await channel.default_exchange.publish(aio_pika.Message(
                 json.dumps({**envelope,"order_version":version}).encode(), message_id=ids[version]),
@@ -79,13 +102,13 @@ async def verify():
             while True:
                 async with db.connection() as conn:
                     versions = await (await conn.execute("""SELECT order_version FROM fulfillment.event_receipts
-                        WHERE order_id=%s ORDER BY order_version""",(order,))).fetchall()
-                if versions == [(1,), (2,), (3,)]:
+                        WHERE order_id=%s AND consumer=%s ORDER BY order_version""",(order,events.AUDIT))).fetchall()
+                if versions == [(1,), (2,), (3,), (4,)]:
                     break
                 await asyncio.sleep(.1)
         assert not await observer.get(fail=False)
         # Fixed TTLs isolate a short retry from a longer retry inserted first.
-        # reservation has no worker until Task 06; use the empty compensation destination here.
+        # Use the empty compensation destination to observe both returns.
         sink = await channel.get_queue("compensation")
         for lane in ("retry", "defer"):
             ids = [str(uuid4()), str(uuid4())]
@@ -101,7 +124,7 @@ async def verify():
                 await arrival.ack()
         bad_id = str(uuid4())
         await channel.default_exchange.publish(aio_pika.Message(
-            json.dumps({**envelope,"order_version":5}).encode(), message_id=bad_id,
+            json.dumps({**envelope,"order_version":6}).encode(), message_id=bad_id,
             headers={"x-deferrals":len(events.STEPS),"x-retries":0}), routing_key=events.AUDIT)
         dead = await channel.get_queue(events.DLQ)
         async with asyncio.timeout(5):

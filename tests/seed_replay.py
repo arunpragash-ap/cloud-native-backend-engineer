@@ -10,7 +10,7 @@ def verify():
         login.raise_for_status()
         client.headers["Authorization"] = "Bearer " + login.json()["access_token"]
         path = (f"/organizations/{fixture('north')}/warehouses/{fixture('north-a')}"
-                f"/inventory/{fixture('north-sku-0')}")
+                f"/inventory/{fixture('north-sku-2')}")
         adjustment = client.post(path + "/adjustments", json={"delta": 3, "reason": "Seed replay check"})
         adjustment.raise_for_status()
         try:

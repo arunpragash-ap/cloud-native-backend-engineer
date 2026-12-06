@@ -47,7 +47,7 @@ class OrderIngestionTest(unittest.TestCase):
         self.assertEqual(replay.headers["Idempotent-Replayed"], "true")
         with psycopg.connect(os.environ["DATABASE_URL"]) as db:
             self.assertEqual(db.execute("""SELECT event_type,schema_version,order_version,correlation_id
-                FROM fulfillment.outbox WHERE order_id=%s""", (order_id,)).fetchall(),
+                FROM fulfillment.outbox WHERE order_id=%s AND event_type='OrderCreated'""", (order_id,)).fetchall(),
                              [("OrderCreated", 2, 1, self.key)])
         url = f"/organizations/{fixture('north')}/orders/{order_id}"
         detail = self.client.get(url, headers={"X-API-Key": "local-demo-north-key"}).json()
@@ -87,6 +87,30 @@ class OrderIngestionTest(unittest.TestCase):
                 db.execute("UPDATE fulfillment.orders SET status='teleported' WHERE id=%s",
                            (created.json()["order_id"],))
             self.assertEqual(rejected.exception.diag.constraint_name, "orders_status_lifecycle")
-            status, = db.execute("SELECT status FROM fulfillment.orders WHERE id=%s",
+            updated, = db.execute("SELECT status FROM fulfillment.orders WHERE id=%s",
                                  (created.json()["order_id"],)).fetchone()
-            self.assertEqual(status, "pending")
+            self.assertIn(updated, ("pending", "inventory_reserved", "failed"))
+
+    def test_reservation_failure_leaves_no_holds(self):
+        from time import monotonic, sleep
+
+        for region, qty, reason in (("unserved", 1, "unsupported_region"),
+                                    ("central", 1_000_000, "insufficient_stock")):
+            with self.subTest(region=region):
+                body = {**self.body, "external_order_id": str(uuid4()), "delivery_region": region,
+                        "lines": [{**self.body["lines"][0], "quantity": qty}]}
+                created = self.submit(body=body)
+                created.raise_for_status()
+                order_id = created.json()["order_id"]
+                url = f"/organizations/{fixture('north')}/orders/{order_id}"
+                deadline = monotonic() + 10
+                while monotonic() < deadline:
+                    order = self.client.get(url, headers={"X-API-Key": "local-demo-north-key"}).json()
+                    if order["status"] != "pending":
+                        break
+                    sleep(.1)
+                self.assertEqual((order["status"], order["failure_reason"]), ("failed", reason))
+                with psycopg.connect(os.environ["DATABASE_URL"]) as db:
+                    (holds,) = db.execute("SELECT count(*) FROM fulfillment.reservations WHERE order_id=%s",
+                                          (order_id,)).fetchone()
+                    self.assertEqual(holds, 0)

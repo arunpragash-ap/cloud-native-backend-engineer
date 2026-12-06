@@ -17,6 +17,7 @@ DLQ = "fulfillment.dead"
 MAINTENANCE = "maintenance"
 ROUTES = {
     "OrderCreated": ("order.created", "reservation"),
+    "InventoryReservationFailed": ("reservation.failed", AUDIT),
     "InventoryReserved": ("inventory.reserved", "payment"),
     "PaymentConfirmed": ("payment.confirmed", "fulfillment"),
     "ShipmentCreated": ("shipment.created", "notification"),
@@ -90,7 +91,7 @@ async def publish_one(pool, channel, *, after_confirm=None):
     exchange = await channel.get_exchange(row["exchange_name"], ensure=False) if row["exchange_name"] else channel.default_exchange
     await exchange.publish(message, routing_key=row["routing_key"], mandatory=True, timeout=3)
     if after_confirm:
-        await after_confirm()
+        await after_confirm(row["event_id"])
     async with pool.connection() as db:
         await db.execute("""UPDATE fulfillment.outbox SET published_at=now(),lease_token=NULL,lease_until=NULL
             WHERE event_id=%s AND lease_token=%s""", (row["event_id"], token))

@@ -39,14 +39,16 @@ flowchart LR
 
 | Responsibility | Local | AWS deployment target |
 |---|---|---|
-| Ingress and application | nginx and Compose services | One EC2 Compose host for timed reviews in ap-south-1 |
+| Ingress and application | nginx and Compose services | Application Load Balancer and independent ECS Fargate API, worker and publisher services across two Availability Zones |
 | Durable state, cache and broker | PostgreSQL, Redis and RabbitMQ containers | Private RDS PostgreSQL, ElastiCache and Amazon MQ for RabbitMQ |
-| Scheduled work | Periodic scheduler container | Scheduler process on the EC2 host |
-| Secrets and telemetry | Runtime environment, per-container metrics and OpenTelemetry | Secrets Manager, instance role and CloudWatch |
+| Scheduled work | Periodic scheduler container | Dedicated scheduler service with database leases |
+| Secrets and telemetry | Runtime environment, per-container metrics and OpenTelemetry | Secrets Manager, ECS task roles and CloudWatch |
+
+Run multiple API and worker tasks and scale them independently. Scale API tasks by request load, and scale worker tasks by queue depth and message age. Bound total database connections when choosing replica counts. Timed Mumbai verification used a single low-cost EC2 host and private managed data services.
 
 ## Domain event flows
 
-Declare shared RabbitMQ queues durable. Use exclusive queues for temporary consumers. Publishers send persistent messages to the `fulfillment.events` topic exchange. Each arrow from the exchange identifies the event and its routing key. Consumers check business prerequisites using durable order and leg state. Each order event, including a leg event, increments `orders.version` under the order row lock in the outbox transaction.
+Declare shared RabbitMQ queues durable. The local single-node broker uses classic work queues and quorum delay queues for at-least-once dead lettering. Use exclusive queues for temporary consumers. Publishers send persistent messages to the `fulfillment.events` topic exchange. Each arrow from the exchange identifies the event and its routing key. Consumers check business prerequisites using durable order and leg state. Each order event, including a leg event, increments `orders.version` under the order row lock in the outbox transaction.
 
 ```mermaid
 flowchart LR
