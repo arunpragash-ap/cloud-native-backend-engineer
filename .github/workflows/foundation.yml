@@ -8,6 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose up -d --build --wait --wait-timeout 180 api worker publisher scheduler
+      - run: docker compose run --rm --no-deps migrate python -m app.seed
       - run: docker compose exec -T api python -m unittest discover -s tests
       - name: Verify transaction, privileges and correlated delivery
         run: |

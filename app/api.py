@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
+from app.auth import router
 from app.common import correlation_id, database_check, log, pool
 
 
@@ -24,6 +25,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Fulfillment API", lifespan=lifespan)
+app.include_router(router)
 
 
 @app.middleware("http")
