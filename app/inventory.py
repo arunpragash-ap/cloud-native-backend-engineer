@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
@@ -122,7 +122,7 @@ async def balance(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Reque
 
 
 @router.post(stock_path + "/adjustments", status_code=201)
-async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustment, request: Request,
+async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustment, request: Request, response: Response,
                  idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
                  actor: Principal = Depends(require(Action.INVENTORY_ADJUST))):
     if body.delta == 0:
@@ -140,6 +140,7 @@ async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustmen
             if previous:
                 if previous[:4] != (warehouse_id, sku_id, body.delta, body.reason):
                     raise HTTPException(409, "Idempotency key already used for another adjustment")
+                response.headers["Idempotent-Replayed"] = "true"
                 movement, on_hand, reserved = previous[4:]
                 return dict(movement_id=movement, on_hand=on_hand, reserved=reserved, available=on_hand-reserved)
         try:

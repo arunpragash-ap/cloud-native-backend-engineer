@@ -55,3 +55,22 @@ Supply an `Idempotency-Key` header (1–128 characters) when retrying a stock ad
 List recorded stock using `GET /organizations/{org_id}/warehouses/{warehouse_id}/inventory?limit=50`. Pass the last returned `sku_id` as `after` for the next page. New adjustment movements include the original request correlation ID and resulting balances. Older movements retain their historical deltas and may have null audit fields.
 
 **Decisions.** Application transactions own balance and ledger writes. Direct SQL using runtime credentials can bypass that convention. Task 12 will detect discrepancies by reconciling ledger deltas to balances. Task 04 will record the simulated sales channel's unit price and currency at ingestion so later allocation and refunds use the original order amounts.
+
+## Order ingestion
+
+Submit to `POST /organizations/{org_id}/orders?channel=storefront` or use `channel=marketplace`. Authenticate as an API Client, Organization Admin or Super Admin. Example body using a SKU ID returned by the catalog:
+
+```json
+{
+  "external_order_id": "demo-sale-42",
+  "delivery_region": "central",
+  "currency": "USD",
+  "lines": [
+    {"sku_id": "25a82864-a319-58af-b28c-a943ebedb1e6", "quantity": 2, "unit_price_minor": 1250}
+  ]
+}
+```
+
+The example uses a seeded North SKU. For another tenant, use a SKU from its catalog. The channel supplies integer unit prices in minor units and one currency (USD, EUR or INR). The creation receipt returns the order ID and initial pending status. Read current status, immutable line prices and total at `GET /organizations/{org_id}/orders/{order_id}`. The order, lines and version-one `OrderCreated` outbox event commit together. The publisher is scheduled for Task 05.
+
+**Decisions.** Only successful commits reserve an idempotency key for adjustments and orders. A rolled-back request may reuse its key with corrected input. A replay returns the original 201 receipt and the header `Idempotent-Replayed: true`. The first successful response omits that header. For orders, the optional request key is scoped by organization and channel and bound to a SHA-256 hash of the validated payload, including prices. Region case, JSON property order and line ordering are normalized. Changed payloads return 409. External order IDs are independently unique within the same scope, so re-submission with a new or absent key returns 409. The seed submits the same keyed fixture twice in each channel.

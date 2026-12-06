@@ -1,4 +1,5 @@
 """Install the local interview fixtures explicitly, using the migration role."""
+import asyncio
 import hashlib
 import os
 from uuid import NAMESPACE_DNS, uuid5
@@ -6,9 +7,20 @@ from uuid import NAMESPACE_DNS, uuid5
 import psycopg
 from argon2 import PasswordHasher
 
+from app.orders import Submission, ingest
+
 
 def fixture(name):
     return uuid5(NAMESPACE_DNS, f"{name}.fulfillment.example")
+
+
+async def seed_channel_orders():
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as db:
+        for channel in ("storefront", "marketplace"):
+            body = Submission(external_order_id="demo-channel-001", delivery_region="central", currency="USD",
+                              lines=[{"sku_id": fixture("north-sku-0"), "quantity": 2, "unit_price_minor": 1250}])
+            for _ in range(2):
+                await ingest(db, fixture("north"), channel, body, "demo-retry-001", f"seed-{channel}-001")
 
 
 def main():
@@ -61,6 +73,7 @@ def main():
                        (fixture(name), fixture(org), digest))
         db.execute("INSERT INTO fulfillment.warehouse_assignments VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                    (fixture("north"), fixture("manager"), fixture("north-a")))
+    asyncio.run(seed_channel_orders())
     for name in ("north", "south", "north-a", "north-b", "south-a"):
         print(name, fixture(name))
 

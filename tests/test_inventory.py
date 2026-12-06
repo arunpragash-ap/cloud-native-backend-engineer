@@ -98,6 +98,7 @@ class InventoryTest(unittest.TestCase):
         self.http.post(path + "/adjustments", headers=self.headers["admin"], json=body).raise_for_status()
         retry = self.http.post(path + "/adjustments", headers={**headers, "X-Correlation-ID": "later"}, json=body)
         self.assertEqual(retry.json(), original)
+        self.assertEqual(retry.headers["Idempotent-Replayed"], "true")
         for change in ({"delta": 3}, {"reason": "different"}):
             self.assertEqual(self.http.post(path + "/adjustments", headers=headers,
                                             json={**body, **change}).status_code, 409)
