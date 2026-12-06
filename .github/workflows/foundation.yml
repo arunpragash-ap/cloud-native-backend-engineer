@@ -20,6 +20,12 @@ jobs:
           grep -F '"event": "malformed_delivery"' "$RUNNER_TEMP/worker.log" | grep -F "$correlation"
           [[ $(grep -c '"event": "malformed_delivery"' "$RUNNER_TEMP/worker.log") -eq 2 ]]
           docker compose exec -T rabbitmq rabbitmqctl list_queues --silent name messages_ready messages_unacknowledged | awk '$1=="foundation.check" && $2==0 && $3==0 { drained=1 } END { exit !drained }'
+      - name: Verify legacy migration, publication crash and direct deferrals
+        run: |
+          sh tests/outbox_upgrade.sh
+          docker compose stop publisher
+          docker compose exec -T api python -m tests.publisher_recovery
+          docker compose up -d --wait --wait-timeout 90 publisher
       - name: Verify health during database loss and stalled event loops
         run: |
           docker compose exec -T api python -m tests.live_health healthy

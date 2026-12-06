@@ -15,7 +15,7 @@ docker compose down
 
 The smoke check sends a correlated HTTP request through the API middleware in a test process. The live worker commits its receipt in PostgreSQL before acknowledging the RabbitMQ delivery. Match the printed correlation ID to the worker log. API docs are available at `/docs` on the selected host port. Each background service serves an internal health check on port 9100.
 
-The bootstrap script provisions separate migration and runtime roles when the database volume is first initialized. The migration job applies numbered SQL files in a transaction before application startup. The publisher and scheduler currently exercise their dependencies and heartbeat. Their business jobs belong to later tasks. See the [architecture](docs/architecture.md).
+The bootstrap script provisions separate migration and runtime roles when the database volume is first initialized. The migration job applies numbered SQL files in a transaction before application startup. The publisher forwards committed outbox rows. The scheduler posts a daily retention command. See the [architecture](docs/architecture.md).
 
 ## Demo authentication
 
@@ -71,10 +71,16 @@ Submit to `POST /organizations/{org_id}/orders?channel=storefront` or use `chann
 }
 ```
 
-The example uses a seeded North SKU. For another tenant, use a SKU from its catalog. The channel supplies integer unit prices in minor units and one currency (USD, EUR or INR). The creation receipt returns the order ID and initial pending status. Read current status, immutable line prices and total at `GET /organizations/{org_id}/orders/{order_id}`. The order, lines and version-one `OrderCreated` outbox event commit together. The publisher is scheduled for Task 05.
+The example uses a seeded North SKU. For another tenant, use a SKU from its catalog. The channel supplies integer unit prices in minor units and one currency (USD, EUR or INR). The creation receipt returns the order ID and initial pending status. Read current status, immutable line prices and total at `GET /organizations/{org_id}/orders/{order_id}`. The order, lines and version-one `OrderCreated` outbox event commit together. The publisher leases committed rows and forwards them to RabbitMQ.
 
 **Decisions.** Only successful commits reserve an idempotency key for adjustments and orders. A rolled-back request may reuse its key with corrected input. A replay returns the original 201 receipt and the header `Idempotent-Replayed: true`. The first successful response omits that header. For orders, the optional request key is scoped by organization and channel and bound to a SHA-256 hash of the validated payload, including prices. Region case, JSON property order and line ordering are normalized. Changed payloads return 409. External order IDs are independently unique within the same scope, so re-submission with a new or absent key returns 409. The seed submits the same keyed fixture twice in each channel.
 
 **Channel identity.** In the interview demo, an API key identifies an organization. An authorized caller selects either simulated sales channel on each submission. The channel label is caller-supplied and does not authenticate a particular sales system. A replay always returns the original `pending` creation receipt, even after fulfillment progresses. Use the order detail endpoint for its current state.
 
 Migration 007 validates existing order statuses. If a development database contains an experimental value, inspect the affected orders and correct their status from their history before retrying the migration. The database checks the nine allowed values; each lifecycle handler must also enforce the permitted transition and actor.
+
+## Outbox and event delivery
+
+Order events carry identifiers and small versioned facts. Consumers read durable order state and check prerequisites. The audit worker converts OrderCreated v1 (`channel`) and v2 (`sales_channel`) to the same receipt shape. Reservation has its own queue for the next milestone. Each event advances the aggregate version in the business transaction. Commands carry a stable business key and target exactly one queue. Global maintenance commands can omit tenant and order; the database deduplicates NULL tenant keys too.
+
+Publishers lease work using SKIP LOCKED and mark a routed message published after confirmation. A crash in between can duplicate delivery. The audit consumer records each message once in its database transaction. Each consumer has separate retry and deferral queues per delay step (1, 4 and 16 seconds), each with a fixed TTL and a dead-letter route directly back to that consumer. Deferrals have their own count and 120-second age budget. Exhaustion records prerequisite_missing. Daily retention deletes confirmed rows older than seven days; pending work stays available. Traceparent is reserved for Task 13. See the [AWS cost decision and IAM setup](infra/aws/README.md).

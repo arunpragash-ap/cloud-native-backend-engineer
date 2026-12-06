@@ -1,3 +1,5 @@
+from functools import partial
+from contextlib import suppress
 import argparse
 import asyncio
 import os
@@ -11,6 +13,7 @@ from psycopg_pool import PoolTimeout
 import aio_pika
 
 from app.common import QUEUE, correlation_id, database_check, log, pool
+from app import events
 from app.health import ProcessHealth
 
 
@@ -25,6 +28,8 @@ async def run(role):
     db = pool()
     await db.open()
     broker = None
+    publisher = None
+    last_retention = 0
 
     async def consume(message):
         value = message.headers.get("x-correlation-id")
@@ -69,16 +74,29 @@ async def run(role):
             if role != "scheduler" and broker is None:
                 try:
                     broker = await aio_pika.connect_robust(os.environ["BROKER_URL"], timeout=2)
+                    channel = await broker.channel(on_return_raises=True)
+                    await events.topology(channel)
+                    if role == "publisher":
+                        publisher = asyncio.create_task(events.publisher_loop(db, channel))
                     if role == "worker":
-                        channel = await broker.channel()
                         await channel.set_qos(prefetch_count=1)
                         queue = await channel.declare_queue(QUEUE, durable=True)
                         await queue.consume(consume)
+                        audit = await channel.get_queue(events.AUDIT)
+                        await audit.consume(partial(events.audit_delivery, db, channel))
+                        maintenance = await channel.get_queue(events.MAINTENANCE)
+                        await maintenance.consume(partial(events.maintain, db, channel))
                 except Exception as exc:
                     log("broker_setup_failed", error=type(exc).__name__)
                     if broker:
                         await broker.close()
                     broker = None
+            if role == "scheduler" and database_ok and time.monotonic() >= last_retention:
+                try:
+                    await events.schedule_retention(db)
+                    last_retention = time.monotonic() + 60
+                except Exception as exc:
+                    log("retention_schedule_failed", level="warning", error=type(exc).__name__)
             broker_ok = None if role == "scheduler" else bool(broker and broker.connected.is_set())
             health.update(database_ok, broker_ok)
             try:
@@ -86,6 +104,10 @@ async def run(role):
             except TimeoutError:
                 pass
     finally:
+        if publisher:
+            publisher.cancel()
+            with suppress(asyncio.CancelledError):
+                await publisher
         if broker:
             await broker.close()
         await db.close()

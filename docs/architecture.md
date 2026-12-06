@@ -39,10 +39,10 @@ flowchart LR
 
 | Responsibility | Local | AWS deployment target |
 |---|---|---|
-| Ingress and application | nginx and Compose services | ALB, ECR and ECS Fargate services |
+| Ingress and application | nginx and Compose services | One EC2 Compose host for timed reviews in ap-south-1 |
 | Durable state, cache and broker | PostgreSQL, Redis and RabbitMQ containers | Private RDS PostgreSQL, ElastiCache and Amazon MQ for RabbitMQ |
-| Scheduled work | Periodic scheduler container | EventBridge Scheduler starts ECS tasks using the same commands |
-| Secrets and telemetry | Runtime environment, per-container metrics and OpenTelemetry | Secrets Manager, task roles and CloudWatch |
+| Scheduled work | Periodic scheduler container | Scheduler process on the EC2 host |
+| Secrets and telemetry | Runtime environment, per-container metrics and OpenTelemetry | Secrets Manager, instance role and CloudWatch |
 
 ## Domain event flows
 

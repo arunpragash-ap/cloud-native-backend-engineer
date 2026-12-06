@@ -1,0 +1,142 @@
+"""Run in isolated Compose CI with the normal publisher temporarily stopped."""
+import asyncio
+import json
+import os
+import signal
+import sys
+from uuid import uuid4
+
+import aio_pika
+import httpx
+
+from app import events
+from app.common import pool
+from app.seed import fixture
+
+
+async def crash():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+async def verify():
+    db = pool()
+    await db.open()
+    broker = await aio_pika.connect(os.environ["BROKER_URL"])
+    channel = await broker.channel(on_return_raises=True)
+    try:
+        if sys.argv[1:] == ["child"]:
+            while True:
+                await events.publish_one(db, channel, after_confirm=crash)
+                await asyncio.sleep(.05)
+        while await events.publish_one(db, channel):
+            pass
+        exchange = await channel.get_exchange(events.EXCHANGE)
+        observer = await channel.declare_queue(exclusive=True)
+        await observer.bind(exchange, "order.created")
+        await observer.bind(exchange, "shipment.created")
+        async with httpx.AsyncClient(base_url="http://api:8000") as api:
+            r = await api.post(f"/organizations/{fixture('north')}/orders?channel=storefront",
+                headers={"X-API-Key":"local-demo-north-key"}, json={"external_order_id":str(uuid4()),
+                "currency":"USD","delivery_region":"central","lines":[{"sku_id":str(fixture("north-sku-0")),
+                "quantity":1,"unit_price_minor":100}]})
+            r.raise_for_status()
+            order = r.json()["order_id"]
+        child = await asyncio.create_subprocess_exec(sys.executable, "-m", "tests.publisher_recovery", "child")
+        assert await asyncio.wait_for(child.wait(), 10) == -signal.SIGKILL
+        first = await observer.get(timeout=3)
+        await first.ack()
+        async with db.connection() as conn:
+            row = await (await conn.execute("SELECT published_at,lease_token FROM fulfillment.outbox WHERE event_id=%s",
+                                            (first.message_id,))).fetchone()
+            assert row[0] is None and row[1] is not None
+        async with asyncio.timeout(20):
+            while not await events.publish_one(db, channel):
+                await asyncio.sleep(.2)
+        duplicate = await observer.get(timeout=3)
+        assert duplicate.message_id == first.message_id
+        await duplicate.ack()
+        async with asyncio.timeout(5):
+            while True:
+                async with db.connection() as conn:
+                    n, = await (await conn.execute("SELECT count(*) FROM fulfillment.event_receipts WHERE event_id=%s",
+                                                   (first.message_id,))).fetchone()
+                if n == 1:
+                    break
+                await asyncio.sleep(.1)
+
+        # Deliver v3 before v2 to audit alone. A valid v2 unblocks v3 on its first deferral.
+        async with db.connection() as conn:
+            await conn.execute("UPDATE fulfillment.orders SET version=3 WHERE id=%s",(order,))
+        envelope = json.loads(first.body)
+        envelope.update(event_type="ShipmentCreated",schema_version=1,payload={"leg":"test"})
+        ids = {}
+        for version in (3,2):
+            ids[version] = str(uuid4())
+            await channel.default_exchange.publish(aio_pika.Message(
+                json.dumps({**envelope,"order_version":version}).encode(), message_id=ids[version]),
+                routing_key=events.AUDIT)
+        async with asyncio.timeout(8):
+            while True:
+                async with db.connection() as conn:
+                    versions = await (await conn.execute("""SELECT order_version FROM fulfillment.event_receipts
+                        WHERE order_id=%s ORDER BY order_version""",(order,))).fetchall()
+                if versions == [(1,), (2,), (3,)]:
+                    break
+                await asyncio.sleep(.1)
+        assert not await observer.get(fail=False)
+        # Fixed TTLs isolate a short retry from a longer retry inserted first.
+        # reservation has no worker until Task 06; use the empty compensation destination here.
+        sink = await channel.get_queue("compensation")
+        for lane in ("retry", "defer"):
+            ids = [str(uuid4()), str(uuid4())]
+            for message_id, delay in zip(ids, (4000, 1000)):
+                await channel.default_exchange.publish(
+                    aio_pika.Message(b"{}", message_id=message_id),
+                    routing_key=f"compensation.{lane}.{delay}")
+            for expected in reversed(ids):
+                async with asyncio.timeout(8):
+                    while not (arrival := await sink.get(fail=False)):
+                        await asyncio.sleep(.1)
+                assert arrival.message_id == expected
+                await arrival.ack()
+        bad_id = str(uuid4())
+        await channel.default_exchange.publish(aio_pika.Message(
+            json.dumps({**envelope,"order_version":5}).encode(), message_id=bad_id,
+            headers={"x-deferrals":len(events.STEPS),"x-retries":0}), routing_key=events.AUDIT)
+        dead = await channel.get_queue(events.DLQ)
+        async with asyncio.timeout(5):
+            while not (msg := await dead.get(fail=False)):
+                await asyncio.sleep(.1)
+        assert msg.message_id == bad_id and msg.headers["reason"] == "prerequisite_missing"
+        assert msg.headers["x-retries"] == 0
+        await msg.ack()
+
+        # An unroutable publish must stay pending. Recover once its target exists.
+        missing = "ci." + str(uuid4())
+        async with db.connection() as conn:
+            row = await (await conn.execute("""INSERT INTO fulfillment.outbox
+                (kind,exchange_name,routing_key,organization_id,event_type,business_key,schema_version,correlation_id,payload)
+                VALUES ('command','',%s,%s,'Replay',%s,1,'ci','{}') RETURNING event_id""",
+                (missing,fixture("north"),str(uuid4())))).fetchone()
+        try:
+            await events.publish_one(db, channel)
+        except aio_pika.exceptions.DeliveryError:
+            pass
+        else:
+            raise AssertionError("Unroutable publish succeeded")
+        async with db.connection() as conn:
+            stamp, = await (await conn.execute("SELECT published_at FROM fulfillment.outbox WHERE event_id=%s", row)).fetchone()
+            assert stamp is None
+            await conn.execute("UPDATE fulfillment.outbox SET lease_until=now() WHERE event_id=%s", row)
+        target = await channel.declare_queue(missing, exclusive=True)
+        assert await events.publish_one(db, channel)
+        routed = await target.get(timeout=2)
+        assert routed.message_id == str(row[0])
+        await routed.ack()
+    finally:
+        await broker.close()
+        await db.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(verify())

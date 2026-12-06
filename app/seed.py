@@ -20,7 +20,8 @@ async def seed_channel_orders():
             body = Submission(external_order_id="demo-channel-001", delivery_region="central", currency="USD",
                               lines=[{"sku_id": fixture("north-sku-0"), "quantity": 2, "unit_price_minor": 1250}])
             for _ in range(2):
-                await ingest(db, fixture("north"), channel, body, "demo-retry-001", f"seed-{channel}-001")
+                await ingest(db, fixture("north"), channel, body, "demo-retry-001", f"seed-{channel}-001",
+                             schema=1 if channel == "storefront" else 2)
 
 
 def main():

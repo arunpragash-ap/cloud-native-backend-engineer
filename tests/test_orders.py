@@ -46,9 +46,9 @@ class OrderIngestionTest(unittest.TestCase):
         replay = self.submit(self.key, {**self.body, "delivery_region": "central", "lines": self.body["lines"][::-1]})
         self.assertEqual(replay.headers["Idempotent-Replayed"], "true")
         with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-            self.assertEqual(db.execute("""SELECT event_type,schema_version,order_version,correlation_id,published_at
+            self.assertEqual(db.execute("""SELECT event_type,schema_version,order_version,correlation_id
                 FROM fulfillment.outbox WHERE order_id=%s""", (order_id,)).fetchall(),
-                             [("OrderCreated", 1, 1, self.key, None)])
+                             [("OrderCreated", 2, 1, self.key)])
         url = f"/organizations/{fixture('north')}/orders/{order_id}"
         detail = self.client.get(url, headers={"X-API-Key": "local-demo-north-key"}).json()
         self.assertEqual(detail["total_minor"], 2599)

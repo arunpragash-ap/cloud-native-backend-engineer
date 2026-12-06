@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 
 from app.auth import Action, Principal, require, tenant
 from app.common import correlation_id
+from app.events import write_event
 
 router = APIRouter(prefix="/organizations/{org_id}/orders")
 Channel = Literal["storefront", "marketplace"]
@@ -37,7 +38,7 @@ class Submission(BaseModel):
         return sorted(lines, key=lambda line: line.sku_id)
 
 
-async def ingest(db, org_id, channel, body, key, correlation):
+async def ingest(db, org_id, channel, body, key, correlation, schema=2):
     payload = body.model_dump(mode="json")
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).digest()
     total = sum(line.quantity * line.unit_price_minor for line in body.lines)
@@ -70,10 +71,9 @@ async def ingest(db, org_id, channel, body, key, correlation):
         (order_id, Jsonb(payload["lines"]), org_id))
     if result.rowcount != len(body.lines):
         raise HTTPException(422, "One or more SKUs are unavailable in this organization")
-    await db.execute("""INSERT INTO fulfillment.outbox
-        (organization_id,order_id,order_version,event_type,schema_version,correlation_id,payload)
-        VALUES (%s,%s,1,'OrderCreated',1,%s,%s)""",
-        (org_id, order_id, correlation, Jsonb({"order_id": str(order_id), "channel": channel})))
+    field = "channel" if schema == 1 else "sales_channel"
+    await write_event(db, org_id, order_id, 1, "OrderCreated",
+                      {"order_id": str(order_id), field: channel}, correlation, schema)
     return order_id, False
 
 
