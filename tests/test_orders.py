@@ -114,3 +114,17 @@ class OrderIngestionTest(unittest.TestCase):
                     (holds,) = db.execute("SELECT count(*) FROM fulfillment.reservations WHERE order_id=%s",
                                           (order_id,)).fetchone()
                     self.assertEqual(holds, 0)
+
+    def test_scenario_override_rejected_outside_demo(self):
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from app.api import app
+
+        with patch.dict(os.environ, {"DEMO_PAYMENT_SCENARIOS": "false"}), TestClient(app) as client:
+            response = client.post(f"/organizations/{fixture('north')}/orders?channel=storefront",
+                                   headers={"X-API-Key": "local-demo-north-key"},
+                                   json={**self.body, "payment_scenario": "fail"})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("disabled", response.json()["detail"])

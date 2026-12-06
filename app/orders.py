@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -83,6 +84,8 @@ async def submit(org_id: UUID, channel: Channel, body: Submission, request: Requ
                  idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
                  actor: Principal = Depends(require(Action.ORDER_SUBMIT))):
     tenant(actor, org_id)
+    if body.payment_scenario != "success" and os.getenv("DEMO_PAYMENT_SCENARIOS") != "true":
+        raise HTTPException(422, "Simulated payment scenarios are disabled")
     async with request.app.state.db.connection() as db:
         order_id, replay = await ingest(db, org_id, channel, body, idempotency_key, correlation_id.get())
     if replay:

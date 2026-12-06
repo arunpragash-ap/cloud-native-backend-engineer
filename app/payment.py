@@ -8,7 +8,7 @@ QUEUE = "payment"
 
 
 async def lock_order(db, org, order):
-    return await (await db.execute("""SELECT status,version,total_minor,currency,payment_scenario
+    return await (await db.execute("""SELECT status,allocation_attempt,total_minor,currency,payment_scenario
         FROM fulfillment.orders WHERE organization_id=%s AND id=%s FOR UPDATE""", (org, order))).fetchone()
 
 
@@ -35,7 +35,7 @@ async def release(db, org, order, attempt, reason, correlation):
 
 async def expire(db, org, order, attempt, correlation):
     state = await lock_order(db, org, order)
-    if not state or state[0] != "inventory_reserved" or state[1] != attempt + 1:
+    if not state or state[0] != "inventory_reserved" or state[1] != attempt:
         return False
     due = await (await db.execute("""SELECT 1 FROM fulfillment.reservations WHERE
         organization_id=%s AND order_id=%s AND attempt_version=%s
@@ -60,7 +60,7 @@ async def apply_result(db, org, order, provider_ref, captured, correlation):
     if not payment or payment[0] == "captured" or (not captured and payment[0] == "declined"):
         return
     _, attempt, amount = payment
-    current = state[0] == "inventory_reserved" and state[1] == attempt + 1
+    current = state[0] == "inventory_reserved" and state[1] == attempt
     if current and await expire(db, org, order, attempt, correlation):
         current = False
     await db.execute("UPDATE fulfillment.payments SET status=%s,ready_at=NULL WHERE provider_ref=%s",
@@ -87,11 +87,10 @@ async def apply_result(db, org, order, provider_ref, captured, correlation):
         await events.append_event(db, org, order, "PaymentDeclined", {"provider_ref": str(provider_ref)}, correlation)
 
 
-async def verify_payment(db, org, order, version, correlation):
+async def verify_payment(db, org, order, attempt, correlation):
     state = await lock_order(db, org, order)
-    if not state or state[:2] != ("inventory_reserved", version):
+    if not state or state[:2] != ("inventory_reserved", attempt):
         return
-    attempt = version - 1
     if await expire(db, org, order, attempt, correlation):
         return
     scenario = state[4]
@@ -111,7 +110,7 @@ async def schedule_due(pool):
         candidates = await (await db.execute("""SELECT DISTINCT r.organization_id,r.order_id,r.attempt_version
             FROM fulfillment.reservations r JOIN fulfillment.orders o ON o.id=r.order_id
             WHERE r.status='active' AND r.expires_at<=clock_timestamp()
-            AND o.status='inventory_reserved' AND o.version=r.attempt_version+1
+            AND o.status='inventory_reserved' AND o.allocation_attempt=r.attempt_version
             AND NOT EXISTS (SELECT 1 FROM fulfillment.outbox e WHERE e.kind='command'
                 AND e.organization_id=r.organization_id AND e.event_type='ExpireReservation'
                 AND e.business_key=r.order_id::text || ':' || r.attempt_version::text)
@@ -144,8 +143,10 @@ async def delivery(pool, channel, message):
                 raise ValueError("Missing correlation ID")
             async with pool.connection() as db:
                 if (kind, event_type) == ("event", "InventoryReserved"):
-                    events.canonical(envelope)
-                    await verify_payment(db, org, order, envelope["order_version"], correlation)
+                    payload = events.canonical(envelope)
+                    # Version one predates reallocation and always refers to the initial hold.
+                    attempt = 1 if envelope["schema_version"] == 1 else int(payload["attempt_version"])
+                    await verify_payment(db, org, order, attempt, correlation)
                 elif (kind, event_type) == ("command", "ExpireReservation"):
                     attempt = int(envelope["payload"]["attempt_version"])
                     await expire(db, org, order, attempt, correlation)

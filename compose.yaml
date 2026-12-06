@@ -65,6 +65,9 @@ services:
     volumes: ["jwtkeys:/run/fulfillment-keys"]
   api:
     <<: *app
+    environment:
+      <<: *runtime
+      DEMO_PAYMENT_SCENARIOS: "${DEMO_PAYMENT_SCENARIOS:-true}"
     volumes: ["jwtkeys:/run/fulfillment-keys:ro"]
     depends_on:
       <<: *dependencies

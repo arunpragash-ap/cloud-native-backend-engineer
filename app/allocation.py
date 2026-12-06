@@ -3,12 +3,20 @@
 
 from itertools import combinations
 
+MAX_SPLIT_CANDIDATES = 12
+
 
 def plan(warehouses, demand, stock, allow_split, max_legs):
     # Exclude warehouses with no useful stock before enumerating combinations.
     eligible = [warehouse for warehouse in warehouses if any(stock.get((warehouse, sku), 0) for sku in demand)]
-    for size in range(1, min(len(eligible), max_legs if allow_split else 1) + 1):
-        for group in combinations(eligible, size):
+    for warehouse in eligible:
+        if all(stock.get((warehouse, sku), 0) >= qty for sku, qty in demand.items()):
+            return [(warehouse, demand)]
+    if not allow_split:
+        return []
+    candidates = eligible[:MAX_SPLIT_CANDIDATES]
+    for size in range(2, min(len(candidates), max_legs) + 1):
+        for group in combinations(candidates, size):
             if all(sum(stock.get((warehouse, sku), 0) for warehouse in group) >= qty
                    for sku, qty in demand.items()):
                 remaining = dict(demand)

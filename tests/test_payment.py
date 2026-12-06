@@ -6,7 +6,7 @@ from uuid import uuid4
 import httpx
 import psycopg
 
-from app import payment
+from app import events, payment
 from app.seed import fixture
 
 
@@ -103,7 +103,10 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
 
         timeout = await self.submit("timeout")
         await self.payment_row(timeout, "pending")
-        await self.db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (timeout,))
+        async with self.db.transaction():
+            await payment.lock_order(self.db, self.org, timeout)
+            await events.append_event(self.db, self.org, timeout, "ShipmentCreated", {"fixture": True}, "intervening")
+            await self.db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (timeout,))
         async with asyncio.timeout(8):
             while not await (await self.db.execute("""SELECT 1 FROM fulfillment.orders
                 WHERE id=%s AND status='cancelled' AND failure_reason='reservation_expired'""",
@@ -112,3 +115,13 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_state(timeout, "cancelled", "released", 1, 0, 0)
         await self.payment_row(outage, "captured")
         await self.assert_state(outage, "payment_confirmed", "committed", 0, 1, 0)
+
+    async def test_capture_can_follow_an_intervening_order_event(self):
+        order = await self.submit("timeout")
+        reference, _, attempt = await self.payment_row(order, "pending")
+        async with self.db.transaction():
+            await payment.lock_order(self.db, self.org, order)
+            await events.append_event(self.db, self.org, order, "ShipmentCreated", {"fixture": True}, "intervening")
+            await payment.apply_result(self.db, self.org, order, reference, True, "capture")
+        self.assertEqual(attempt, 1)
+        await self.assert_state(order, "payment_confirmed", "committed", 0, 1, 0)

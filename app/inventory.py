@@ -38,7 +38,7 @@ class Warehouse(Input):
 
 class AllocationRules(Input):
     allow_split: bool
-    max_legs: int = Field(ge=1, le=10)
+    max_legs: int = Field(ge=1, le=4)
     region_fallback: bool
 
 

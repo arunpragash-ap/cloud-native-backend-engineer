@@ -19,7 +19,7 @@ class AllocationMismatch(Exception):
 
 async def reserve(db, org_id, order_id, event_id, version, payload, correlation, before_transition=None, after_leg=None,
                   event_type="OrderCreated"):
-    order = await (await db.execute("""SELECT status,version,delivery_region,total_minor,hold_ttl_seconds FROM fulfillment.orders
+    order = await (await db.execute("""SELECT status,version,delivery_region,total_minor,hold_ttl_seconds,allocation_attempt FROM fulfillment.orders
         WHERE organization_id=%s AND id=%s FOR UPDATE""", (org_id, order_id))).fetchone()
     if order is None or not isinstance(version, int) or version < 1 or (event_type == "OrderCreated" and version != 1):
         raise ValueError("OrderCreated does not identify an existing order at its expected version")
@@ -40,10 +40,11 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
     amounts = [sum(prices[sku] * quantity for sku, quantity in lines.items()) for _, lines in legs]
     if legs and sum(amounts) != order[3]:
         raise AllocationMismatch("Allocation amounts do not reconcile to order total")
+    attempt = (order[5] or 0) + 1
     for (warehouse_id, lines), amount in zip(legs, amounts, strict=True):
         await db.execute("""INSERT INTO fulfillment.allocation_legs
             (organization_id,order_id,attempt_version,warehouse_id,amount_minor)
-            VALUES (%s,%s,%s,%s,%s)""", (org_id, order_id, version, warehouse_id, amount))
+            VALUES (%s,%s,%s,%s,%s)""", (org_id, order_id, attempt, warehouse_id, amount))
         for sku_id, quantity in lines.items():
             await db.execute("""WITH hold AS (
                 INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,attempt_version,expires_at)
@@ -57,16 +58,17 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
                 organization_id,warehouse_id,sku_id,on_hand_delta,reserved_delta,reason,
                 on_hand_after,reserved_after,correlation_id,reservation_id
             ) SELECT organization_id,warehouse_id,sku_id,0,quantity,'Order reservation',on_hand,reserved,%s,id
-            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, version, order[4], correlation))
+            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, attempt, order[4], correlation))
         if after_leg:
             await after_leg()
     if legs:
         if before_transition:
             await before_transition()
-        await db.execute("UPDATE fulfillment.orders SET status='inventory_reserved' WHERE id=%s", (order_id,))
+        await db.execute("""UPDATE fulfillment.orders SET status='inventory_reserved',allocation_attempt=%s
+            WHERE id=%s""", (attempt, order_id))
         result = {"legs": [{"warehouse_id": str(w), "amount_minor": amount}
                            for (w, _), amount in zip(legs, amounts, strict=True)],
-                  "attempt_version": version}
+                  "attempt_version": attempt}
         if len(legs) == 1:
             result["warehouse_id"] = str(legs[0][0])
         await events.append_event(db, org_id, order_id, "InventoryReserved", result, correlation, schema=2)

@@ -51,3 +51,15 @@ IF (SELECT count(*) FROM fulfillment.reservations WHERE status='active'
 THEN RAISE EXCEPTION 'bad hold expiry backfill'; END IF;
 END $$;
 SQL
+sql <<'SQL'
+UPDATE fulfillment.orders SET version=12;
+UPDATE fulfillment.organizations SET max_legs=10;
+SQL
+sql < db/012_pin_allocation_attempt.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.orders WHERE version=12 AND allocation_attempt=1) <> 1
+   OR (SELECT count(*) FROM fulfillment.organizations WHERE max_legs=4) <> 1
+THEN RAISE EXCEPTION 'bad allocation attempt backfill'; END IF;
+END $$;
+SQL
