@@ -107,7 +107,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         await self.payment_row(timeout, "pending")
         async with self.db.transaction():
             await payment.lock_order(self.db, self.org, timeout)
-            await events.append_event(self.db, self.org, timeout, "ShipmentCreated", {"fixture": True}, "intervening")
+            await events.append_event(self.db, self.org, timeout, "ShipmentDispatched", {"fixture": True}, "intervening")
             await self.db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (timeout,))
         async with asyncio.timeout(8):
             while not await (await self.db.execute("""SELECT 1 FROM fulfillment.orders
@@ -123,7 +123,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         reference, _, attempt = await self.payment_row(order, "pending")
         async with self.db.transaction():
             await payment.lock_order(self.db, self.org, order)
-            await events.append_event(self.db, self.org, order, "ShipmentCreated", {"fixture": True}, "intervening")
+            await events.append_event(self.db, self.org, order, "ShipmentDispatched", {"fixture": True}, "intervening")
             await payment.apply_result(self.db, self.org, order, reference, True, "capture")
         self.assertEqual(attempt, 1)
         await self.assert_state(order, "payment_confirmed", "committed", 0, 1, 0)

@@ -133,7 +133,8 @@ async def verify():
         async with asyncio.timeout(5):
             while not (msg := await dead.get(fail=False)):
                 await asyncio.sleep(.1)
-        assert msg.message_id == bad_id and msg.headers["reason"] == "prerequisite_missing"
+        assert msg.message_id == bad_id and msg.headers["reason"] == "prerequisite_missing", (
+            msg.message_id, msg.headers, msg.body)
         assert msg.headers["x-retries"] == 0
         await msg.ack()
 
