@@ -1,0 +1,33 @@
+name: Foundation
+on: [push, pull_request]
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: compose.yaml:tests/compose.ci.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait --wait-timeout 180 api worker publisher scheduler
+      - run: docker compose exec -T api python -m unittest discover -s tests
+      - name: Verify transaction, privileges and correlated delivery
+        run: |
+          correlation=$(docker compose exec -T api python -m tests.smoke | tail -1)
+          [[ "$correlation" == foundation-* ]]
+          docker compose logs worker > "$RUNNER_TEMP/worker.log"
+          grep -F "$correlation" "$RUNNER_TEMP/worker.log"
+          [[ $(grep -c '"event": "malformed_delivery"' "$RUNNER_TEMP/worker.log") -eq 2 ]]
+          docker compose exec -T rabbitmq rabbitmqctl list_queues --silent name messages_ready messages_unacknowledged | awk '$1=="foundation.check" && $2==0 && $3==0 { drained=1 } END { exit !drained }'
+      - name: Verify health during database loss and stalled event loops
+        run: |
+          docker compose exec -T api python -m tests.live_health healthy
+          docker compose stop postgres
+          docker compose exec -T api python -m tests.live_health db-down
+          docker compose start postgres
+          docker compose exec -T api python -m tests.live_health healthy
+          docker compose kill -s SIGUSR1 worker publisher scheduler
+          docker compose exec -T api python -m tests.live_health stalled
+          docker compose exec -T api python -m tests.live_health healthy
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v

@@ -1,0 +1,81 @@
+x-app: &app
+  pull_policy: never
+  image: fulfillment-local
+  environment: &runtime
+    DATABASE_URL: postgresql://fulfillment_app:${RUNTIME_PASSWORD:-local_app}@postgres/fulfillment
+    BROKER_URL: amqp://fulfillment:${BROKER_PASSWORD:-local_broker}@rabbitmq/
+    REDIS_URL: redis://redis:6379
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+    rabbitmq: {condition: service_healthy}
+    redis: {condition: service_healthy}
+
+x-process-health: &process-health
+  test: ["CMD", "python", "-m", "app.probe", "9100"]
+  interval: 5s
+  timeout: 3s
+  retries: 10
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: fulfillment
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_admin}
+      RUNTIME_PASSWORD: ${RUNTIME_PASSWORD:-local_app}
+      MIGRATION_PASSWORD: ${MIGRATION_PASSWORD:-local_migrate}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/bootstrap.sh:/docker-entrypoint-initdb.d/bootstrap.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "fulfillment"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: fulfillment
+      RABBITMQ_DEFAULT_PASS: ${BROKER_PASSWORD:-local_broker}
+    volumes: ["mqdata:/var/lib/rabbitmq"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  migrate:
+    build: .
+    image: fulfillment-local
+    command: ["python", "-m", "app.migrate"]
+    environment:
+      DATABASE_URL: postgresql://fulfillment_migrate:${MIGRATION_PASSWORD:-local_migrate}@postgres/fulfillment
+    depends_on:
+      postgres: {condition: service_healthy}
+  api:
+    <<: *app
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      <<: *process-health
+      test: ["CMD", "python", "-m", "app.probe", "8000", "/readyz"]
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.process", "worker"]
+    healthcheck: *process-health
+  publisher:
+    <<: *app
+    command: ["python", "-m", "app.process", "publisher"]
+    healthcheck: *process-health
+  scheduler:
+    <<: *app
+    command: ["python", "-m", "app.process", "scheduler"]
+    healthcheck: *process-health
+volumes:
+  pgdata:
+  mqdata:

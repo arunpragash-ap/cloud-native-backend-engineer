@@ -1,0 +1,14 @@
+x-tests: &tests
+  - ./tests:/srv/tests:ro
+services:
+  api:
+    volumes: *tests
+  worker:
+    volumes: *tests
+    command: ["python", "-m", "tests.stall_process", "worker"]
+  scheduler:
+    volumes: *tests
+    command: ["python", "-m", "tests.stall_process", "scheduler"]
+  publisher:
+    volumes: *tests
+    command: ["python", "-m", "tests.stall_process", "publisher"]

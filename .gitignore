@@ -1,1 +1,4 @@
 /.local-tasks/
+__pycache__/
+.env
+.venv/

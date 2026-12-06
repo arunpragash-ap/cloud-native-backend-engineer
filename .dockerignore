@@ -1,0 +1,9 @@
+*
+!requirements.txt
+!app/
+!app/**
+!db/
+!db/**
+!tests/
+!tests/**
+**/__pycache__/
