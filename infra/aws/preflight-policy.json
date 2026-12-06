@@ -1,0 +1,25 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "QuotePublicOnDemandPrices",
+      "Effect": "Allow",
+      "Action": "pricing:GetProducts",
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}
+    },
+    {
+      "Sid": "InspectMumbaiCapacityAndNetwork",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeSecurityGroups",
+        "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstances",
+        "rds:DescribeOrderableDBInstanceOptions", "rds:DescribeDBSubnetGroups", "rds:DescribeDBInstances",
+        "mq:DescribeBrokerInstanceOptions", "mq:ListBrokers",
+        "elasticache:DescribeCacheSubnetGroups", "elasticache:DescribeCacheClusters"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "ap-south-1"}}
+    }
+  ]
+}

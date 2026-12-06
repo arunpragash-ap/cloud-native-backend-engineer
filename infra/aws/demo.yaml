@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Temporary Mumbai fulfillment acceptance environment
+Parameters:
+  Vpc: {Type: AWS::EC2::VPC::Id}
+  Subnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  Image: {Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>', Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64}
+  TeardownRoleArn: {Type: String}
+  DeleteAt: {Type: String}
+Resources:
+  Group:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private fulfillment demo traffic
+      VpcId: !Ref Vpc
+  DatabaseIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref Group, SourceSecurityGroupId: !Ref Group, IpProtocol: tcp, FromPort: 5432, ToPort: 5432}
+  CacheIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref Group, SourceSecurityGroupId: !Ref Group, IpProtocol: tcp, FromPort: 6379, ToPort: 6379}
+  BrokerIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: {GroupId: !Ref Group, SourceSecurityGroupId: !Ref Group, IpProtocol: tcp, FromPort: 5671, ToPort: 5671}
+  DbNetwork:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties: {DBSubnetGroupDescription: temporary demo, SubnetIds: !Ref Subnets}
+  CacheNetwork:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties: {Description: temporary demo, SubnetIds: !Ref Subnets}
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}}
+  CacheSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}}
+  BrokerSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties: {GenerateSecretString: {PasswordLength: 40, ExcludePunctuation: true}}
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Ref AWS::StackName
+      DBName: fulfillment
+      DBInstanceClass: db.t4g.micro
+      Engine: postgres
+      EngineVersion: '16.16'
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      BackupRetentionPeriod: 0
+      DeleteAutomatedBackups: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      MasterUsername: demoowner
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString}}'
+      VPCSecurityGroups: [!Ref Group]
+      DBSubnetGroupName: !Ref DbNetwork
+  Cache:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Ref AWS::StackName
+      ReplicationGroupDescription: Temporary fulfillment verification
+      Engine: redis
+      EngineVersion: '7.1'
+      CacheNodeType: cache.t4g.micro
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      AuthToken: !Sub '{{resolve:secretsmanager:${CacheSecret}:SecretString}}'
+      SnapshotRetentionLimit: 0
+      SecurityGroupIds: [!Ref Group]
+      CacheSubnetGroupName: !Ref CacheNetwork
+  Broker:
+    Type: AWS::AmazonMQ::Broker
+    Properties:
+      BrokerName: !Sub '${AWS::StackName}-mq'
+      EngineType: RABBITMQ
+      EngineVersion: '4.3'
+      HostInstanceType: mq.m7g.medium
+      AutoMinorVersionUpgrade: true
+      DeploymentMode: SINGLE_INSTANCE
+      PubliclyAccessible: false
+      SecurityGroups: [!Ref Group]
+      SubnetIds: [!Select [0, !Ref Subnets]]
+      Users: [{Username: demoapp, Password: !Sub '{{resolve:secretsmanager:${BrokerSecret}:SecretString}}'}]
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      RoleName: !Sub '${AWS::StackName}-host'
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: ReadDemoCredentials
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref DbSecret, !Ref CacheSecret, !Ref BrokerSecret]}]
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {InstanceProfileName: !Sub "${AWS::StackName}-profile", Roles: [!Ref HostRole]}
+  Host:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t4g.small
+      ImageId: !Ref Image
+      IamInstanceProfile: !Ref Profile
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          GroupSet: [!Ref Group]
+          SubnetId: !Select [0, !Ref Subnets]
+          AssociatePublicIpAddress: true
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eu
+          dnf install -y docker
+          systemctl enable --now docker
+  CleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-timer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: scheduler.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: DeleteOnlyThisStack
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 'cloudformation:DeleteStack', Resource: !Ref 'AWS::StackId'}
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref TeardownRoleArn
+                Condition: {StringEquals: {'iam:PassedToService': cloudformation.amazonaws.com}}
+  Deadline:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${AWS::StackName}-cleanup'
+      ScheduleExpression: !Sub 'at(${DeleteAt})'
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:cloudformation:deleteStack
+        RoleArn: !GetAtt CleanupRole.Arn
+        Input: !Sub '{"StackName":"${AWS::StackId}","RoleARN":"${TeardownRoleArn}"}'
+Outputs:
+  HostId: {Value: !Ref Host}
+  DbHost: {Value: !GetAtt Db.Endpoint.Address}
+  CacheHost: {Value: !GetAtt Cache.PrimaryEndPoint.Address}
+  BrokerURL: {Value: !Select [0, !GetAtt Broker.AmqpEndpoints]}
+  DbSecret: {Value: !Ref DbSecret}
+  CacheSecret: {Value: !Ref CacheSecret}
+  BrokerSecret: {Value: !Ref BrokerSecret}
