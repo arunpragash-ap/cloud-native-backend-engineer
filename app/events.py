@@ -22,6 +22,9 @@ ROUTES = {
     "ReservationExpired": ("reservation.expired", AUDIT),
     "PaymentDeclined": ("payment.declined", AUDIT),
     "PaymentConfirmed": ("payment.confirmed", "fulfillment"),
+    "ShipmentDispatched": ("shipment.dispatched", AUDIT),
+    "ShipmentDelivered": ("shipment.delivered", AUDIT),
+    "ShipmentFailed": ("shipment.failed", AUDIT),
     "ShipmentCreated": ("shipment.created", "notification"),
     "OrderCancelled": ("order.cancelled", "compensation"),
 }

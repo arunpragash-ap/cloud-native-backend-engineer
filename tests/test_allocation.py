@@ -43,7 +43,7 @@ class AllocationTests(unittest.IsolatedAsyncioTestCase):
         row = await (await self.db.execute("""SELECT id FROM fulfillment.orders
             WHERE organization_id=%s AND external_order_id='demo-split-001'""", (self.org,))).fetchone()
         order = await self.state(str(row[0]))
-        self.assertIn(order["status"], ("inventory_reserved", "payment_confirmed"))
+        self.assertIn(order["status"], ("inventory_reserved", "payment_confirmed", "processing", "shipped", "delivered"))
         self.assertEqual({(leg["warehouse_id"], leg["amount_minor"]) for leg in order["allocation_legs"]},
                          {(str(fixture(site)), 2500) for site in ("north-a", "north-b")})
 

@@ -9,6 +9,7 @@ from pathlib import Path
 import jwt
 
 DEFAULT_PATH = "/run/fulfillment-keys/jwt.json"
+WEBHOOK_PATH = "/run/fulfillment-keys/webhook.key"
 
 
 class KeyRing:
@@ -36,18 +37,22 @@ class KeyRing:
                           audience="fulfillment", options={"require": ["sub", "iat", "exp"]})
 
 
-def initialize():
-    path = Path(DEFAULT_PATH)
+def initialize_file(path, contents):
     if path.exists():
         return
-    data = {"active": "local-1", "keys": {"local-1": base64.b64encode(secrets.token_bytes(32)).decode()}}
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w") as f:
-        json.dump(data, f)
+        f.write(contents)
         f.flush()
         try:
             os.link(f.name, path)
         except FileExistsError:
             pass
+
+
+def initialize():
+    data = {"active": "local-1", "keys": {"local-1": base64.b64encode(secrets.token_bytes(32)).decode()}}
+    initialize_file(Path(DEFAULT_PATH), json.dumps(data))
+    initialize_file(Path(WEBHOOK_PATH), secrets.token_hex(32))
 
 
 if __name__ == "__main__":

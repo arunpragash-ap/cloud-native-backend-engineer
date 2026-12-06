@@ -23,6 +23,8 @@ DATABASE_URL=postgresql://fulfillment_migrate:$migrate_password@$DbHost/fulfillm
 ENV
 cat > "$work/runtime" <<ENV
 DATABASE_URL=postgresql://fulfillment_app:$app_password@$DbHost/fulfillment?sslmode=verify-full
+DEMO_PAYMENT_SCENARIOS=true
+DEMO_SHIPPING_SCENARIOS=true
 BROKER_URL=amqps://demoapp:$broker_password@${BrokerURL#amqps://}/
 REDIS_URL=rediss://:$cache_password@$CacheHost:6379/0
 ENV

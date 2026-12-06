@@ -35,6 +35,12 @@ async def seed_channel_orders():
                                        lines=[{"sku_id": fixture("north-sku-4"), "quantity": 1,
                                                "unit_price_minor": 1250}])
             await ingest(db, fixture("north"), "storefront", payment_order, name, name, hold_ttl_seconds=ttl)
+        for scenario in ("timeout", "delay", "success"):
+            name = f"demo-shipment-{scenario}"
+            shipment = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                  shipping_scenario=scenario, lines=[{"sku_id": fixture("north-sku-7"),
+                                                                     "quantity": 1, "unit_price_minor": 1250}])
+            await ingest(db, fixture("north"), "storefront", shipment, name, name)
 
 def main():
     hasher = PasswordHasher()

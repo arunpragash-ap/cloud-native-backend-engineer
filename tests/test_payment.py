@@ -22,7 +22,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
     async def submit(self, scenario):
         response = await self.api.post(f"/organizations/{self.org}/orders?channel=storefront", json={
             "external_order_id": str(uuid4()), "delivery_region": "central", "currency": "USD",
-            "payment_scenario": scenario,
+            "payment_scenario": scenario, "shipping_scenario": "timeout",
             "lines": [{"sku_id": str(fixture("north-sku-20")), "quantity": 1, "unit_price_minor": 432}],
         })
         response.raise_for_status()
@@ -45,7 +45,9 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
              WHERE p.order_id=o.id AND f.amount_minor=432)
             FROM fulfillment.orders o JOIN fulfillment.reservations r ON r.order_id=o.id WHERE o.id=%s""",
                                             (order,))).fetchone()
-        self.assertEqual(row, (status, hold, releases, confirmed, refunds))
+        allowed = (status, "processing") if status == "payment_confirmed" else (status,)
+        self.assertIn(row[0], allowed)
+        self.assertEqual(row[1:], (hold, releases, confirmed, refunds))
 
     async def test_success_and_decline(self):
         for scenario, outcome in (("success", "captured"), ("fail", "declined")):

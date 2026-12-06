@@ -29,6 +29,7 @@ class Submission(BaseModel):
     external_order_id: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\x00]+$", min_length=1, max_length=128)]
     delivery_region: Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=r"^[^\x00]+$", min_length=1, max_length=200)]
     currency: Literal["USD", "INR", "EUR"]
+    shipping_scenario: Literal["success", "fail", "delay", "timeout", "outage"] = "success"
     payment_scenario: Literal["success", "fail", "delay", "timeout", "outage"] = "success"
     lines: list[OrderLine] = Field(min_length=1, max_length=100)
 
@@ -46,10 +47,10 @@ async def ingest(db, org_id, channel, body, key, correlation, schema=2, *, hold_
     total = sum(line.quantity * line.unit_price_minor for line in body.lines)
     # Both natural keys arbitrate concurrent submissions inside PostgreSQL.
     row = await (await db.execute("""INSERT INTO fulfillment.orders
-        (organization_id,channel,external_order_id,idempotency_key,payload_hash,delivery_region,currency,total_minor,payment_scenario,hold_ttl_seconds)
-        SELECT id,%s,%s,%s,%s,%s,%s,%s,%s,%s FROM fulfillment.organizations WHERE id=%s
+        (organization_id,channel,external_order_id,idempotency_key,payload_hash,delivery_region,currency,total_minor,payment_scenario,hold_ttl_seconds,shipping_scenario)
+        SELECT id,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s FROM fulfillment.organizations WHERE id=%s
         ON CONFLICT DO NOTHING RETURNING id""",
-        (channel, body.external_order_id, key, digest, body.delivery_region, body.currency, total, body.payment_scenario, hold_ttl_seconds, org_id))).fetchone()
+        (channel, body.external_order_id, key, digest, body.delivery_region, body.currency, total, body.payment_scenario, hold_ttl_seconds, body.shipping_scenario, org_id))).fetchone()
     if not row:
         if key is not None:
             previous = await (await db.execute("""SELECT id,payload_hash FROM fulfillment.orders
@@ -86,6 +87,8 @@ async def submit(org_id: UUID, channel: Channel, body: Submission, request: Requ
     tenant(actor, org_id)
     if body.payment_scenario != "success" and os.getenv("DEMO_PAYMENT_SCENARIOS") != "true":
         raise HTTPException(422, "Simulated payment scenarios are disabled")
+    if body.shipping_scenario != "success" and os.getenv("DEMO_SHIPPING_SCENARIOS") != "true":
+        raise HTTPException(422, "Simulated shipping scenarios are disabled")
     async with request.app.state.db.connection() as db:
         order_id, replay = await ingest(db, org_id, channel, body, idempotency_key, correlation_id.get())
     if replay:
@@ -110,4 +113,7 @@ async def detail(org_id: UUID, order_id: UUID, request: Request, actor: Principa
             await cur.execute("""SELECT warehouse_id,amount_minor,attempt_version FROM fulfillment.allocation_legs
                 WHERE organization_id=%s AND order_id=%s ORDER BY attempt_version,warehouse_id""",
                 (org_id, order_id))
-            return {**order, "lines": lines, "allocation_legs": await cur.fetchall()}
+            legs = await cur.fetchall()
+            await cur.execute("""SELECT provider_ref,warehouse_id,attempt_version,status FROM fulfillment.shipments
+                WHERE organization_id=%s AND order_id=%s ORDER BY attempt_version,warehouse_id""", (org_id, order_id))
+            return {**order, "lines": lines, "allocation_legs": legs, "shipments": await cur.fetchall()}

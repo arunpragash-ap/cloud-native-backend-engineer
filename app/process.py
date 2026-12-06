@@ -13,7 +13,7 @@ from psycopg_pool import PoolTimeout
 import aio_pika
 
 from app.common import QUEUE, correlation_id, database_check, log, pool
-from app import events, payment, reservation
+from app import events, payment, reservation, shipping
 from app.health import ProcessHealth
 
 
@@ -88,6 +88,9 @@ async def run(role):
                         await reservations.consume(partial(reservation.delivery, db, channel))
                         payments = await channel.get_queue(payment.QUEUE)
                         await payments.consume(partial(payment.delivery, db, channel))
+                        for name in (shipping.FULFILLMENT, shipping.NOTIFICATION):
+                            destination = await channel.get_queue(name)
+                            await destination.consume(partial(shipping.delivery, db, channel, queue=name))
                         maintenance = await channel.get_queue(events.MAINTENANCE)
                         await maintenance.consume(partial(events.maintain, db, channel))
                 except Exception as exc:
@@ -104,8 +107,9 @@ async def run(role):
             if role == "scheduler" and database_ok:
                 try:
                     await payment.schedule_due(db)
+                    await shipping.schedule_due(db)
                 except Exception as exc:
-                    log("payment_schedule_failed", level="warning", error=type(exc).__name__)
+                    log("fulfillment_schedule_failed", level="warning", error=type(exc).__name__)
             broker_ok = None if role == "scheduler" else bool(broker and broker.connected.is_set())
             health.update(database_ok, broker_ok)
             try:

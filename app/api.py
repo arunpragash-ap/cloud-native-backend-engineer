@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from anyio import CapacityLimiter
 
 from app.signing import KeyRing
+from app import webhooks
 from app.orders import router as order_router
 from app.inventory import router as inventory_router
 from app.auth import LOGIN_LIMIT, router
@@ -20,6 +21,7 @@ from app.common import correlation_id, database_check, log, pool
 @asynccontextmanager
 async def lifespan(app):
     app.state.keyring = KeyRing.load()
+    app.state.webhook_secret = webhooks.load_secret()
     app.state.login_slots = CapacityLimiter(2)
     app.state.db = pool()
     await app.state.db.open()
@@ -36,6 +38,7 @@ app = FastAPI(title="Fulfillment API", lifespan=lifespan)
 app.include_router(router)
 app.include_router(inventory_router)
 app.include_router(order_router)
+app.include_router(webhooks.router)
 
 
 @app.middleware("http")
