@@ -13,7 +13,7 @@ from psycopg_pool import PoolTimeout
 import aio_pika
 
 from app.common import QUEUE, correlation_id, database_check, log, pool
-from app import events, reservation
+from app import events, payment, reservation
 from app.health import ProcessHealth
 
 
@@ -86,6 +86,8 @@ async def run(role):
                         await audit.consume(partial(events.audit_delivery, db, channel))
                         reservations = await channel.get_queue(reservation.CONSUMER)
                         await reservations.consume(partial(reservation.delivery, db, channel))
+                        payments = await channel.get_queue(payment.QUEUE)
+                        await payments.consume(partial(payment.delivery, db, channel))
                         maintenance = await channel.get_queue(events.MAINTENANCE)
                         await maintenance.consume(partial(events.maintain, db, channel))
                 except Exception as exc:
@@ -99,6 +101,11 @@ async def run(role):
                     last_retention = time.monotonic() + 60
                 except Exception as exc:
                     log("retention_schedule_failed", level="warning", error=type(exc).__name__)
+            if role == "scheduler" and database_ok:
+                try:
+                    await payment.schedule_due(db)
+                except Exception as exc:
+                    log("payment_schedule_failed", level="warning", error=type(exc).__name__)
             broker_ok = None if role == "scheduler" else bool(broker and broker.connected.is_set())
             health.update(database_ok, broker_ok)
             try:

@@ -89,7 +89,7 @@ class OrderIngestionTest(unittest.TestCase):
             self.assertEqual(rejected.exception.diag.constraint_name, "orders_status_lifecycle")
             updated, = db.execute("SELECT status FROM fulfillment.orders WHERE id=%s",
                                  (created.json()["order_id"],)).fetchone()
-            self.assertIn(updated, ("pending", "inventory_reserved", "failed"))
+            self.assertIn(updated, ("pending", "inventory_reserved", "payment_confirmed", "failed"))
 
     def test_reservation_failure_leaves_no_holds(self):
         from time import monotonic, sleep

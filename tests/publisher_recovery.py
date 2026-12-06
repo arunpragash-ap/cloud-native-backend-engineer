@@ -38,7 +38,7 @@ async def verify():
         async with httpx.AsyncClient(base_url="http://api:8000") as api:
             r = await api.post(f"/organizations/{fixture('north')}/orders?channel=storefront",
                 headers={"X-API-Key":"local-demo-north-key"}, json={"external_order_id":str(uuid4()),
-                "currency":"USD","delivery_region":"central","lines":[{"sku_id":str(fixture("north-sku-0")),
+                "currency":"USD","payment_scenario":"timeout","delivery_region":"central","lines":[{"sku_id":str(fixture("north-sku-0")),
                 "quantity":1,"unit_price_minor":100}]})
             r.raise_for_status()
             order = r.json()["order_id"]

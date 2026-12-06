@@ -42,9 +42,22 @@ class AllocationRules(Input):
     region_fallback: bool
 
 
+@router.get("/allocation-rules")
+async def get_allocation_rules(org_id: UUID, request: Request,
+                               actor: Principal = Depends(require(Action.ALLOCATION_MANAGE))):
+    tenant(actor, org_id)
+    async with request.app.state.db.connection() as db, db.cursor(row_factory=dict_row) as cur:
+        await cur.execute("""SELECT allow_split,max_legs,region_fallback
+            FROM fulfillment.organizations WHERE id=%s""", (org_id,))
+        rules = await cur.fetchone()
+        if rules is None:
+            raise HTTPException(404, "Organization unavailable")
+        return rules
+
+
 @router.put("/allocation-rules")
 async def update_allocation_rules(org_id: UUID, body: AllocationRules, request: Request,
-                                  actor: Principal = Depends(require(Action.CATALOG_MANAGE))):
+                                  actor: Principal = Depends(require(Action.ALLOCATION_MANAGE))):
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
         result = await db.execute("""UPDATE fulfillment.organizations

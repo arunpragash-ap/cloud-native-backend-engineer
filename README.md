@@ -94,8 +94,14 @@ The Compose CI workflow kills a worker after the first leg of a split and verifi
 
 ## Allocation rules
 
-An organization admin can set `allow_split`, `max_legs` (1–10), and `region_fallback` with `PUT /organizations/{org_id}/allocation-rules`. Defaults are splitting enabled, three legs, and fallback disabled. The planner tries the requested region first and prefers a single warehouse. Splits consume stock in priority order with warehouse ID as the tie breaker. The split heuristic does not search all possible warehouse combinations. Opt-in fallback adds active warehouses outside the requested region when the local plan cannot fill the order.
+An organization admin can set `allow_split`, `max_legs` (1–10), and `region_fallback` with `PUT /organizations/{org_id}/allocation-rules`. Defaults are splitting enabled, three legs, and fallback disabled. The planner tries the requested region first and prefers a single warehouse. Splits consume stock in priority order with warehouse ID as the tie breaker. Within the eligible region set, the planner checks combinations in order of fewest legs, then warehouse priority. Opt-in fallback adds active warehouses outside the requested region when the local plan cannot fill the order.
 
 Order details expose each warehouse leg, its amount in minor units, and its allocation attempt version. A new attempt needs the current order version and a pending order with no active or committed holds. Released holds remain as history. Failed allocation records `unsupported_region`, `no_active_warehouse`, or `insufficient_stock`.
 
 Start the publisher and worker before seeding and wait for their asynchronous processing before inspecting demo orders. On a fresh database, `demo-split-001` allocates four units of `DEMO-SPLIT` across North A and North B at 2500 USD minor units per leg. Only those two warehouses carry this SKU.
+
+## Simulated payment and expiry
+
+Order submission accepts an optional `payment_scenario`. The default is `success`. Use `fail` to decline immediately, `delay` to capture after five seconds, `outage` to recover and capture after fifteen seconds, or `timeout` to leave payment unanswered. Keep the scheduler, publisher and worker running for delayed results and expiry. Active holds expire after fifteen minutes by default. The demo seed also includes a two-second timeout fixture and a delayed capture.
+
+Payment and expiry lock the same order. Capture commits the active holds and emits `PaymentConfirmed`. Decline or expiry releases stock and writes the release to the movement ledger. The payment simulator records a late capture as one refund for the original amount using the provider reference as the idempotency key. The expiry migration backfills existing active holds from their original creation time.

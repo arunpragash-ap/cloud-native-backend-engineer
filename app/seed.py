@@ -29,6 +29,12 @@ async def seed_channel_orders():
         split = Submission(external_order_id="demo-split-001", delivery_region="central", currency="USD",
                            lines=[{"sku_id": fixture("north-split-sku"), "quantity": 4, "unit_price_minor": 1250}])
         await ingest(db, fixture("north"), "storefront", split, "demo-split-001", "seed-split-001")
+        for name, scenario, ttl in (("demo-expiry-001", "timeout", 2), ("demo-delay-001", "delay", 900)):
+            payment_order = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                       payment_scenario=scenario,
+                                       lines=[{"sku_id": fixture("north-sku-4"), "quantity": 1,
+                                               "unit_price_minor": 1250}])
+            await ingest(db, fixture("north"), "storefront", payment_order, name, name, hold_ttl_seconds=ttl)
 
 def main():
     hasher = PasswordHasher()

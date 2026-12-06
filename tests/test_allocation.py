@@ -23,7 +23,7 @@ class AllocationTests(unittest.IsolatedAsyncioTestCase):
 
     async def order(self, sku, quantity, region="central"):
         response = await self.api.post(self.path + "/orders", params={"channel": "storefront"}, json={
-            "external_order_id": str(uuid4()), "delivery_region": region, "currency": "USD",
+            "external_order_id": str(uuid4()), "delivery_region": region, "currency": "USD", "payment_scenario": "timeout",
             "lines": [{"sku_id": str(sku), "quantity": quantity, "unit_price_minor": 123}],
         })
         response.raise_for_status()
@@ -43,7 +43,7 @@ class AllocationTests(unittest.IsolatedAsyncioTestCase):
         row = await (await self.db.execute("""SELECT id FROM fulfillment.orders
             WHERE organization_id=%s AND external_order_id='demo-split-001'""", (self.org,))).fetchone()
         order = await self.state(str(row[0]))
-        self.assertEqual(order["status"], "inventory_reserved")
+        self.assertIn(order["status"], ("inventory_reserved", "payment_confirmed"))
         self.assertEqual({(leg["warehouse_id"], leg["amount_minor"]) for leg in order["allocation_legs"]},
                          {(str(fixture(site)), 2500) for site in ("north-a", "north-b")})
 
@@ -68,6 +68,9 @@ class AllocationTests(unittest.IsolatedAsyncioTestCase):
         updated = await self.api.put(self.path + "/allocation-rules", headers=headers,
                                      json={"allow_split": False, "max_legs": 1, "region_fallback": True})
         updated.raise_for_status()
+        policy = await self.api.get(self.path + "/allocation-rules", headers=headers)
+        self.assertEqual(policy.json(), updated.json())
+        self.assertEqual((await self.api.get(self.path + "/allocation-rules")).status_code, 403)
         self.addAsyncCleanup(self.db.execute, """UPDATE fulfillment.organizations
             SET allow_split=true,max_legs=3 WHERE id=%s""", (self.org,))
         accepted = await self.state(await self.order(fixture("north-sku-5"), 1, region))
@@ -133,3 +136,11 @@ class AllocationTests(unittest.IsolatedAsyncioTestCase):
         balances = await (await self.db.execute("""SELECT on_hand,reserved,available
             FROM fulfillment.inventory WHERE sku_id=%s""", (sku,))).fetchone()
         self.assertIn(balances, ((0, 0, 0), (1, 1, 0)))
+
+
+    def test_planner_finds_later_combination_within_leg_limit(self):
+        from app.allocation import plan
+
+        stock = {("first", "a"): 1, ("second", "a"): 2, ("third", "b"): 2}
+        self.assertEqual(plan(["first", "second", "third"], {"a": 2, "b": 2}, stock, True, 2),
+                         [("second", {"a": 2}), ("third", {"b": 2})])

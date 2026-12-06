@@ -22,3 +22,32 @@ IF NOT EXISTS (SELECT FROM fulfillment.outbox WHERE event_id='00000000-0000-0000
     AND published_at='2025-01-01' AND traceparent IS NULL) THEN RAISE EXCEPTION 'bad migration'; END IF;
 END $$;
 SQL
+sql < db/009_reservations.sql
+sql <<'SQL'
+INSERT INTO fulfillment.warehouses (organization_id,id,name)
+SELECT id,'00000000-0000-0000-0000-000000000003','Upgrade warehouse' FROM fulfillment.organizations;
+INSERT INTO fulfillment.products (organization_id,id,name)
+SELECT id,'00000000-0000-0000-0000-000000000004','Upgrade product' FROM fulfillment.organizations;
+INSERT INTO fulfillment.skus (organization_id,id,product_id,code)
+SELECT p.organization_id,gen_random_uuid(),p.id,s.status
+FROM fulfillment.products p CROSS JOIN (VALUES ('active'), ('committed'), ('released')) s(status);
+INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand,reserved)
+SELECT s.organization_id,w.id,s.id,5,CASE WHEN s.code='released' THEN 0 ELSE 1 END
+FROM fulfillment.skus s JOIN fulfillment.warehouses w USING (organization_id);
+INSERT INTO fulfillment.order_lines (organization_id,order_id,sku_id,quantity,unit_price_minor)
+SELECT o.organization_id,o.id,s.id,1,1 FROM fulfillment.orders o JOIN fulfillment.skus s USING (organization_id);
+INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,status,created_at)
+SELECT o.organization_id,o.id,w.id,s.id,1,s.code,'2025-01-01 UTC'
+FROM fulfillment.orders o JOIN fulfillment.skus s USING (organization_id)
+JOIN fulfillment.warehouses w USING (organization_id);
+SQL
+sql < db/010_allocation.sql
+sql < db/011_payments.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.reservations WHERE status='active'
+       AND expires_at=created_at+interval '15 minutes') <> 1
+   OR (SELECT count(*) FROM fulfillment.reservations WHERE status<>'active' AND expires_at IS NULL) <> 2
+THEN RAISE EXCEPTION 'bad hold expiry backfill'; END IF;
+END $$;
+SQL

@@ -28,6 +28,7 @@ class Submission(BaseModel):
     external_order_id: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\x00]+$", min_length=1, max_length=128)]
     delivery_region: Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=r"^[^\x00]+$", min_length=1, max_length=200)]
     currency: Literal["USD", "INR", "EUR"]
+    payment_scenario: Literal["success", "fail", "delay", "timeout", "outage"] = "success"
     lines: list[OrderLine] = Field(min_length=1, max_length=100)
 
     @field_validator("lines")
@@ -38,16 +39,16 @@ class Submission(BaseModel):
         return sorted(lines, key=lambda line: line.sku_id)
 
 
-async def ingest(db, org_id, channel, body, key, correlation, schema=2):
-    payload = body.model_dump(mode="json")
+async def ingest(db, org_id, channel, body, key, correlation, schema=2, *, hold_ttl_seconds=900):
+    payload = body.model_dump(mode="json", exclude_defaults=True)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).digest()
     total = sum(line.quantity * line.unit_price_minor for line in body.lines)
     # Both natural keys arbitrate concurrent submissions inside PostgreSQL.
     row = await (await db.execute("""INSERT INTO fulfillment.orders
-        (organization_id,channel,external_order_id,idempotency_key,payload_hash,delivery_region,currency,total_minor)
-        SELECT id,%s,%s,%s,%s,%s,%s,%s FROM fulfillment.organizations WHERE id=%s
+        (organization_id,channel,external_order_id,idempotency_key,payload_hash,delivery_region,currency,total_minor,payment_scenario,hold_ttl_seconds)
+        SELECT id,%s,%s,%s,%s,%s,%s,%s,%s,%s FROM fulfillment.organizations WHERE id=%s
         ON CONFLICT DO NOTHING RETURNING id""",
-        (channel, body.external_order_id, key, digest, body.delivery_region, body.currency, total, org_id))).fetchone()
+        (channel, body.external_order_id, key, digest, body.delivery_region, body.currency, total, body.payment_scenario, hold_ttl_seconds, org_id))).fetchone()
     if not row:
         if key is not None:
             previous = await (await db.execute("""SELECT id,payload_hash FROM fulfillment.orders

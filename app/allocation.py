@@ -1,26 +1,28 @@
 """Plan an order allocation using stock locked by the reservation transaction."""
 
 
+from itertools import combinations
+
+
 def plan(warehouses, demand, stock, allow_split, max_legs):
-    for warehouse in warehouses:
-        if all(stock.get((warehouse, sku), 0) >= qty for sku, qty in demand.items()):
-            return [(warehouse, demand)]
-    if not allow_split:
-        return []
-    remaining = dict(demand)
-    legs = []
-    for warehouse in warehouses:
-        take = {sku: min(qty, stock.get((warehouse, sku), 0)) for sku, qty in remaining.items()}
-        take = {sku: qty for sku, qty in take.items() if qty}
-        if not take:
-            continue
-        legs.append((warehouse, take))
-        for sku, qty in take.items():
-            remaining[sku] -= qty
-        if not any(remaining.values()):
-            return legs
-        if len(legs) == max_legs:
-            break
+    # Exclude warehouses with no useful stock before enumerating combinations.
+    eligible = [warehouse for warehouse in warehouses if any(stock.get((warehouse, sku), 0) for sku in demand)]
+    for size in range(1, min(len(eligible), max_legs if allow_split else 1) + 1):
+        for group in combinations(eligible, size):
+            if all(sum(stock.get((warehouse, sku), 0) for warehouse in group) >= qty
+                   for sku, qty in demand.items()):
+                remaining = dict(demand)
+                legs = []
+                for warehouse in group:
+                    take = {}
+                    for sku, qty in remaining.items():
+                        units = min(qty, stock.get((warehouse, sku), 0))
+                        if units:
+                            take[sku] = units
+                            remaining[sku] -= units
+                    if take:
+                        legs.append((warehouse, take))
+                return legs
     return []
 
 

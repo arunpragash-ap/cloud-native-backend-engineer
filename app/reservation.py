@@ -13,9 +13,13 @@ from app.allocation import plan_order
 CONSUMER = "reservation"
 
 
+class AllocationMismatch(Exception):
+    pass
+
+
 async def reserve(db, org_id, order_id, event_id, version, payload, correlation, before_transition=None, after_leg=None,
                   event_type="OrderCreated"):
-    order = await (await db.execute("""SELECT status,version,delivery_region,total_minor FROM fulfillment.orders
+    order = await (await db.execute("""SELECT status,version,delivery_region,total_minor,hold_ttl_seconds FROM fulfillment.orders
         WHERE organization_id=%s AND id=%s FOR UPDATE""", (org_id, order_id))).fetchone()
     if order is None or not isinstance(version, int) or version < 1 or (event_type == "OrderCreated" and version != 1):
         raise ValueError("OrderCreated does not identify an existing order at its expected version")
@@ -35,15 +39,15 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
     legs, prices, reason = await plan_order(db, org_id, order[2], order_id)
     amounts = [sum(prices[sku] * quantity for sku, quantity in lines.items()) for _, lines in legs]
     if legs and sum(amounts) != order[3]:
-        raise RuntimeError("Allocation amounts do not reconcile to order total")
+        raise AllocationMismatch("Allocation amounts do not reconcile to order total")
     for (warehouse_id, lines), amount in zip(legs, amounts, strict=True):
         await db.execute("""INSERT INTO fulfillment.allocation_legs
             (organization_id,order_id,attempt_version,warehouse_id,amount_minor)
             VALUES (%s,%s,%s,%s,%s)""", (org_id, order_id, version, warehouse_id, amount))
         for sku_id, quantity in lines.items():
             await db.execute("""WITH hold AS (
-                INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,attempt_version)
-                VALUES (%s,%s,%s,%s,%s,%s) RETURNING *
+                INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,attempt_version,expires_at)
+                VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+make_interval(secs => %s)) RETURNING *
             ), changed AS (
                 UPDATE fulfillment.inventory i SET reserved=i.reserved+h.quantity FROM hold h
                 WHERE (i.organization_id,i.warehouse_id,i.sku_id)=(h.organization_id,h.warehouse_id,h.sku_id)
@@ -53,7 +57,7 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
                 organization_id,warehouse_id,sku_id,on_hand_delta,reserved_delta,reason,
                 on_hand_after,reserved_after,correlation_id,reservation_id
             ) SELECT organization_id,warehouse_id,sku_id,0,quantity,'Order reservation',on_hand,reserved,%s,id
-            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, version, correlation))
+            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, version, order[4], correlation))
         if after_leg:
             await after_leg()
     if legs:
@@ -101,6 +105,10 @@ async def delivery(pool, channel, message, *, before_transition=None, after_comm
                     if attempt == 2:
                         raise
                     await asyncio.sleep(.1 * (attempt + 1))
+        except AllocationMismatch:
+            await events.redirect(channel, message, events.DLQ,
+                                  {**message.headers, "reason": "allocation_mismatch", "original_queue": CONSUMER})
+            return
         except (ValueError, KeyError, TypeError):
             await events.redirect(channel, message, events.DLQ,
                                   {**message.headers, "reason": "invalid_event", "original_queue": CONSUMER})
