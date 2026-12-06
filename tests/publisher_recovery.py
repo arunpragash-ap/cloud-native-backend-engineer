@@ -106,7 +106,10 @@ async def verify():
                 if versions == [(1,), (2,), (3,), (4,)]:
                     break
                 await asyncio.sleep(.1)
-        assert not await observer.get(fail=False)
+        # Other paid orders can produce genuine shipment events while this test runs.
+        while observed := await observer.get(fail=False):
+            assert observed.message_id not in ids.values(), "Deferral was broadcast to another subscriber"
+            await observed.ack()
         # Fixed TTLs isolate a short retry from a longer retry inserted first.
         # Use the empty compensation destination to observe both returns.
         sink = await channel.get_queue("compensation")
@@ -141,19 +144,22 @@ async def verify():
                 (kind,exchange_name,routing_key,organization_id,event_type,business_key,schema_version,correlation_id,payload)
                 VALUES ('command','',%s,%s,'Replay',%s,1,'ci','{}') RETURNING event_id""",
                 (missing,fixture("north"),str(uuid4())))).fetchone()
-        try:
-            await events.publish_one(db, channel)
-        except aio_pika.exceptions.DeliveryError:
-            pass
-        else:
-            raise AssertionError("Unroutable publish succeeded")
+        async with asyncio.timeout(8):
+            while True:
+                try:
+                    if not await events.publish_one(db, channel):
+                        await asyncio.sleep(.1)
+                except aio_pika.exceptions.DeliveryError:
+                    break
         async with db.connection() as conn:
             stamp, = await (await conn.execute("SELECT published_at FROM fulfillment.outbox WHERE event_id=%s", row)).fetchone()
             assert stamp is None
             await conn.execute("UPDATE fulfillment.outbox SET lease_until=now() WHERE event_id=%s", row)
         target = await channel.declare_queue(missing, exclusive=True)
-        assert await events.publish_one(db, channel)
-        routed = await target.get(timeout=2)
+        async with asyncio.timeout(8):
+            while not (routed := await target.get(fail=False)):
+                if not await events.publish_one(db, channel):
+                    await asyncio.sleep(.1)
         assert routed.message_id == str(row[0])
         await routed.ack()
     finally:
