@@ -1,11 +1,12 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from app.common import correlation_id
 from app.auth import Action, Principal, require, tenant, warehouse_access
 
 router = APIRouter(prefix="/organizations/{org_id}")
@@ -27,6 +28,12 @@ class Warehouse(Input):
     address: Label
     regions: list[Label] = Field(min_length=1, max_length=100)
     priority: int = Field(default=100, ge=0, le=2147483647)
+
+
+    @field_validator("regions")
+    @classmethod
+    def normalize_regions(cls, values):
+        return sorted({region.lower() for region in values})
 
 
 class Adjustment(Input):
@@ -84,6 +91,21 @@ async def create_warehouse(org_id: UUID, body: Warehouse, request: Request,
 stock_path = "/warehouses/{warehouse_id}/inventory/{sku_id}"
 
 
+@router.get("/warehouses/{warehouse_id}/inventory")
+async def warehouse_inventory(org_id: UUID, warehouse_id: UUID, request: Request,
+                              limit: PageSize = 100, after: UUID | None = None,
+                              actor: Principal = Depends(require(Action.INVENTORY_READ))):
+    async with request.app.state.db.connection() as db:
+        await warehouse_access(db, actor, org_id, warehouse_id)
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute("""SELECT i.sku_id,s.code,i.on_hand,i.reserved,i.available
+                FROM fulfillment.inventory i JOIN fulfillment.skus s
+                ON (s.organization_id,s.id)=(i.organization_id,i.sku_id)
+                WHERE i.organization_id=%s AND i.warehouse_id=%s AND (%s::uuid IS NULL OR i.sku_id>%s)
+                ORDER BY i.sku_id LIMIT %s""", (org_id, warehouse_id, after, after, limit))
+            return await cur.fetchall()
+
+
 @router.get(stock_path)
 async def balance(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Request,
                   actor: Principal = Depends(require(Action.INVENTORY_READ))):
@@ -101,12 +123,25 @@ async def balance(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Reque
 
 @router.post(stock_path + "/adjustments", status_code=201)
 async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustment, request: Request,
+                 idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
                  actor: Principal = Depends(require(Action.INVENTORY_ADJUST))):
     if body.delta == 0:
         raise HTTPException(422, "Adjustment must be nonzero")
     key = (org_id, warehouse_id, sku_id)
     async with request.app.state.db.connection() as db:
         await warehouse_access(db, actor, org_id, warehouse_id)
+        if idempotency_key is not None:
+            # Serialize the lookup and first write even when the inventory row does not yet exist.
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                             (f"adjust:{org_id}:{idempotency_key}",))
+            previous = await (await db.execute("""SELECT warehouse_id,sku_id,on_hand_delta,reason,
+                id,on_hand_after,reserved_after FROM fulfillment.stock_movements
+                WHERE organization_id=%s AND idempotency_key=%s""", (org_id, idempotency_key))).fetchone()
+            if previous:
+                if previous[:4] != (warehouse_id, sku_id, body.delta, body.reason):
+                    raise HTTPException(409, "Idempotency key already used for another adjustment")
+                movement, on_hand, reserved = previous[4:]
+                return dict(movement_id=movement, on_hand=on_hand, reserved=reserved, available=on_hand-reserved)
         try:
             await db.execute("""INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id)
                                 VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", key)
@@ -118,8 +153,10 @@ async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustmen
         if not row:
             raise HTTPException(409, "Adjustment exceeds available stock")
         movement, = await (await db.execute("""INSERT INTO fulfillment.stock_movements
-            (organization_id,warehouse_id,sku_id,on_hand_delta,reason,actor_id)
-            VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""", (*key, body.delta, body.reason, actor.id))).fetchone()
+            (organization_id,warehouse_id,sku_id,on_hand_delta,reason,actor_id,
+             idempotency_key,on_hand_after,reserved_after,correlation_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (*key, body.delta, body.reason, actor.id, idempotency_key, row[0], row[1], correlation_id.get()))).fetchone()
         return dict(movement_id=movement, on_hand=row[0], reserved=row[1], available=row[2])
 
 
@@ -130,7 +167,7 @@ async def movements(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Req
     async with request.app.state.db.connection() as db:
         await warehouse_access(db, actor, org_id, warehouse_id)
         async with db.cursor(row_factory=dict_row) as cur:
-            await cur.execute("""SELECT id,on_hand_delta,reserved_delta,reason,actor_id,created_at
+            await cur.execute("""SELECT id,on_hand_delta,reserved_delta,on_hand_after,reserved_after,correlation_id,reason,actor_id,created_at
                 FROM fulfillment.stock_movements WHERE (organization_id,warehouse_id,sku_id)=(%s,%s,%s)
                 AND (%s::bigint IS NULL OR id<%s) ORDER BY id DESC LIMIT %s""",
                               (org_id, warehouse_id, sku_id, before, before, limit))

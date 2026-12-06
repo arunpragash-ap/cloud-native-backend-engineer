@@ -27,8 +27,10 @@ With Compose running, execute `docker compose run --rm --no-deps migrate python 
 | Organization Admin | Username `admin` | North organization and its warehouses |
 | Warehouse Manager | Username `manager` | North organization and assigned warehouse north-a |
 | API Client | Header `X-API-Key: local-demo-north-key` | North organization and warehouse reads |
+| Organization Admin | Username `south-admin` | South organization and its warehouses |
+| API Client | Header `X-API-Key: local-demo-south-key` | South organization and warehouse reads |
 
-For human users, POST `{"username":"manager","password":"local-interview-only"}` to `/auth/login`. All three demo users share this local password. Send the returned token as `Authorization: Bearer <token>` for up to 15 minutes. Use `GET /auth/me` to inspect the authenticated identity. Each request resolves the current role and organization from PostgreSQL. Human passwords use Argon2id and the API stores a SHA-256 digest of each client key.
+For human users, POST `{"username":"manager","password":"local-interview-only"}` to `/auth/login`. All demo human users share this local password. Send the returned token as `Authorization: Bearer <token>` for up to 15 minutes. Use `GET /auth/me` to inspect the authenticated identity. Each request resolves the current role and organization from PostgreSQL. Human passwords use Argon2id and the API stores a SHA-256 digest of each client key.
 
 Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{org_id}/warehouses/{warehouse_id}`. Authorized human users may PATCH the warehouse with `{"status":"offline"}` or `{"status":"active"}`. Swagger UI documents both authentication schemes. Order lifecycle transitions will be wired to authorization when their endpoints are introduced.
 
@@ -38,7 +40,7 @@ Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{
 - For deployment, inject the key ring into the API as `JWT_KEYRING` from AWS Secrets Manager, or mount a secret file and set `JWT_KEYRING_FILE`. Its JSON shape is `{"active":"v2","keys":{"v2":"<base64 of 32 random bytes>"}}`. Each token carries its signing key ID. To rotate, deploy the new verification key to every replica, deploy the new active ID, then retire the old key after 15 minutes from the last issuance with it. Restart replicas at each stage to reload the ring.
 - Each API process runs at most two concurrent Argon2id verifications. The current 64 MiB cost budgets approximately 128 MiB for concurrent password hashing per process. Redis admits 15 attempts per username and 60 per peer IP per 60-second window across replicas. Invalid credentials count toward both limits. Behind a proxy, configure the ASGI server to trust forwarded addresses only from that proxy.
 - API routes use the shared role-to-action matrix for permission checks, followed by tenant and warehouse assignment checks on the requested resource. The runtime database role cannot delete organizations or warehouses.
-- For a new non-demo client, run `docker compose run --rm --no-deps migrate python -m app.issue_key <organization-uuid>` in a private terminal. It prints the generated key once and stores its SHA-256 digest. Keys use the `ful_` prefix and 32 random bytes. The fixed North key above is a local interview fixture.
+- For a new non-demo client, run `docker compose run --rm --no-deps migrate python -m app.issue_key <organization-uuid>` in a private terminal. It prints the generated key once and stores its SHA-256 digest. Keys use the `ful_` prefix and 32 random bytes. The fixed demo keys above are local interview fixtures.
 
 ## Warehouse inventory
 
@@ -47,3 +49,9 @@ The demo seed creates 3 organizations, 10 warehouses and 100 products with SKUs.
 Use `GET /organizations/{org_id}/skus` to find a SKU ID. Read its balance at `/organizations/{org_id}/warehouses/{warehouse_id}/inventory/{sku_id}`. POST `{"delta":-2,"reason":"Cycle count"}` to the balance URL plus `/adjustments`. The response includes a movement ID and the committed balance. Read the audit history at `/movements`. Organization admins and super admins can add warehouses and create products with one or more SKU codes. Warehouse managers can adjust their assigned stock. API clients have read access.
 
 **Decisions.** PostgreSQL derives available stock from on-hand and reserved quantities. A conditional row update serializes competing adjustments. A movement and its balance change commit together. Runtime permissions keep prior movements append-only. The per-username login limit bounds guessing across IP addresses. Repeated attempts against a known username can also temporarily block a legitimate login for the remainder of the 60-second window.
+
+Supply an `Idempotency-Key` header (1–128 characters) when retrying a stock adjustment. A successful key belongs to its organization. Reusing it with the same warehouse, SKU, delta and reason returns the original movement ID and balances, even after later movements. Changing those inputs returns 409. Failed attempts leave the key available. Without the header each submission is a separate adjustment.
+
+List recorded stock using `GET /organizations/{org_id}/warehouses/{warehouse_id}/inventory?limit=50`. Pass the last returned `sku_id` as `after` for the next page. New adjustment movements include the original request correlation ID and resulting balances. Older movements retain their historical deltas and may have null audit fields.
+
+**Decisions.** Application transactions own balance and ledger writes. Direct SQL using runtime credentials can bypass that convention. Task 12 will detect discrepancies by reconciling ledger deltas to balances. Task 04 will record the simulated sales channel's unit price and currency at ingestion so later allocation and refunds use the original order amounts.

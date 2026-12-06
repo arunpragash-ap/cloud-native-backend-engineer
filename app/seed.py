@@ -41,11 +41,12 @@ def main():
                         INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
                         VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *
                     ) INSERT INTO fulfillment.stock_movements
-                        (organization_id,warehouse_id,sku_id,on_hand_delta,reason)
-                        SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock' FROM opened""",
+                        (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
+                        SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
                                (org_id, warehouse_id, sku_id, 10 + slot + index))
         for user, role, org in (("super", "super_admin", None), ("admin", "organization_admin", "north"),
                                 ("manager", "warehouse_manager", "north"),
+                                ("south-admin", "organization_admin", "south"),
                                 ("retired", "warehouse_manager", "north")):
             if db.execute("SELECT 1 FROM fulfillment.principals WHERE id=%s", (fixture(user),)).fetchone():
                 continue
@@ -53,9 +54,11 @@ def main():
                           VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                        (fixture(user), fixture(org) if org else None, role, user,
                         hasher.hash("local-interview-only"), user != "retired"))
-        db.execute("""INSERT INTO fulfillment.principals (id,organization_id,role,key_hash)
-                      VALUES (%s,%s,'api_client',%s) ON CONFLICT DO NOTHING""",
-                   (fixture("client"), fixture("north"), hashlib.sha256(b"local-demo-north-key").digest()))
+        for org, name in (("north", "client"), ("south", "south-client")):
+            digest = hashlib.sha256(f"local-demo-{org}-key".encode()).digest()
+            db.execute("""INSERT INTO fulfillment.principals (id,organization_id,role,key_hash)
+                          VALUES (%s,%s,'api_client',%s) ON CONFLICT DO NOTHING""",
+                       (fixture(name), fixture(org), digest))
         db.execute("INSERT INTO fulfillment.warehouse_assignments VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                    (fixture("north"), fixture("manager"), fixture("north-a")))
     for name in ("north", "south", "north-a", "north-b", "south-a"):
