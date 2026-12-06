@@ -23,11 +23,14 @@ def main():
                           VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
                        (fixture(name), fixture(org), name))
         for user, role, org in (("super", "super_admin", None), ("admin", "organization_admin", "north"),
-                                ("manager", "warehouse_manager", "north")):
-            db.execute("""INSERT INTO fulfillment.principals (id,organization_id,role,username,password_hash)
-                          VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                                ("manager", "warehouse_manager", "north"),
+                                ("retired", "warehouse_manager", "north")):
+            if db.execute("SELECT 1 FROM fulfillment.principals WHERE id=%s", (fixture(user),)).fetchone():
+                continue
+            db.execute("""INSERT INTO fulfillment.principals (id,organization_id,role,username,password_hash,active)
+                          VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                        (fixture(user), fixture(org) if org else None, role, user,
-                        hasher.hash("local-interview-only")))
+                        hasher.hash("local-interview-only"), user != "retired"))
         db.execute("""INSERT INTO fulfillment.principals (id,organization_id,role,key_hash)
                       VALUES (%s,%s,'api_client',%s) ON CONFLICT DO NOTHING""",
                    (fixture("client"), fixture("north"), hashlib.sha256(b"local-demo-north-key").digest()))

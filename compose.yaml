@@ -5,7 +5,7 @@ x-app: &app
     DATABASE_URL: postgresql://fulfillment_app:${RUNTIME_PASSWORD:-local_app}@postgres/fulfillment
     BROKER_URL: amqp://fulfillment:${BROKER_PASSWORD:-local_broker}@rabbitmq/
     REDIS_URL: redis://redis:6379
-  depends_on:
+  depends_on: &dependencies
     migrate: {condition: service_completed_successfully}
     rabbitmq: {condition: service_healthy}
     redis: {condition: service_healthy}
@@ -58,8 +58,17 @@ services:
       DATABASE_URL: postgresql://fulfillment_migrate:${MIGRATION_PASSWORD:-local_migrate}@postgres/fulfillment
     depends_on:
       postgres: {condition: service_healthy}
+  signing-init:
+    image: fulfillment-local
+    pull_policy: never
+    command: ["python", "-m", "app.signing"]
+    volumes: ["jwtkeys:/run/fulfillment-keys"]
   api:
     <<: *app
+    volumes: ["jwtkeys:/run/fulfillment-keys:ro"]
+    depends_on:
+      <<: *dependencies
+      signing-init: {condition: service_completed_successfully}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     healthcheck:
       <<: *process-health
@@ -79,3 +88,4 @@ services:
 volumes:
   pgdata:
   mqdata:
+  jwtkeys:

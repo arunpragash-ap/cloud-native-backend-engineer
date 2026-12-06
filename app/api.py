@@ -8,12 +8,17 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 
+from anyio import CapacityLimiter
+
+from app.signing import KeyRing
 from app.auth import router
 from app.common import correlation_id, database_check, log, pool
 
 
 @asynccontextmanager
 async def lifespan(app):
+    app.state.keyring = KeyRing.load()
+    app.state.login_slots = CapacityLimiter(2)
     app.state.db = pool()
     await app.state.db.open()
     app.state.redis = Redis.from_url(os.environ["REDIS_URL"], socket_timeout=2)

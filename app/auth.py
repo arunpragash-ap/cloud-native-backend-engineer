@@ -1,4 +1,6 @@
-import asyncio
+from enum import StrEnum
+from anyio import to_thread
+from redis.exceptions import RedisError
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -44,20 +46,36 @@ def invalid():
     return HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
 
 
-async def signer(db):
-    row = await (await db.execute("SELECT secret FROM fulfillment.jwt_signer")).fetchone()
-    return bytes(row[0])
+# Atomically start a 60-second window on the first request for each dimension.
+LOGIN_LIMIT = """
+local blocked = 0
+for i, key in ipairs(KEYS) do
+    local n = redis.call('INCR', key)
+    if n == 1 then redis.call('EXPIRE', key, 60) end
+    if n > tonumber(ARGV[i]) then blocked = 1 end
+end
+return blocked
+"""
 
 
 @router.post("/auth/login")
 async def login(body: Login, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    user_digest = hashlib.sha256(body.username.encode()).hexdigest()
+    try:
+        blocked = await request.app.state.redis.eval(
+            LOGIN_LIMIT, 2, f"login:ip:{ip}", f"login:user:{user_digest}", 60, 15)
+    except RedisError:
+        raise HTTPException(503, "Login temporarily unavailable")
+    if blocked:
+        raise HTTPException(429, "Login limit reached", headers={"Retry-After": "60"})
     async with request.app.state.db.connection() as db:
         row = await (await db.execute(
             "SELECT id, password_hash FROM fulfillment.principals WHERE username=%s AND active",
             (body.username,))).fetchone()
-        secret = await signer(db)
     try:
-        await asyncio.to_thread(passwords.verify, row[1] if row else dummy_hash, body.password)
+        await to_thread.run_sync(passwords.verify, row[1] if row else dummy_hash, body.password,
+                                 limiter=request.app.state.login_slots)
     except VerifyMismatchError:
         raise invalid()
     if not row:
@@ -65,7 +83,7 @@ async def login(body: Login, request: Request):
     now = datetime.now(timezone.utc)
     claims = dict(sub=str(row[0]), iss=issuer, aud=audience, iat=now,
                   exp=now + timedelta(seconds=ttl_seconds))
-    return {"access_token": jwt.encode(claims, secret, algorithm="HS256"),
+    return {"access_token": request.app.state.keyring.encode(claims),
             "token_type": "bearer", "expires_in": ttl_seconds}
 
 
@@ -79,9 +97,7 @@ async def authenticate(request: Request, token: HTTPAuthorizationCredentials = D
             value = hashlib.sha256(key.encode()).digest()
         else:
             try:
-                claims = jwt.decode(token.credentials, await signer(db), algorithms=["HS256"],
-                                    issuer=issuer, audience=audience,
-                                    options={"require": ["sub", "iat", "exp"]})
+                claims = request.app.state.keyring.decode(token.credentials)
                 value = UUID(claims["sub"])
             except (jwt.InvalidTokenError, ValueError):
                 raise invalid()
@@ -94,8 +110,33 @@ async def authenticate(request: Request, token: HTTPAuthorizationCredentials = D
     return Principal(*row)
 
 
+class Action(StrEnum):
+    SELF_READ = "self.read"
+    ORGANIZATION_READ = "organization.read"
+    WAREHOUSE_READ = "warehouse.read"
+    WAREHOUSE_STATUS = "warehouse.change_status"
+
+
+READ = frozenset((Action.SELF_READ, Action.ORGANIZATION_READ, Action.WAREHOUSE_READ))
+WAREHOUSE_OPERATIONS = READ | {Action.WAREHOUSE_STATUS}
+PERMISSIONS = {
+    "super_admin": WAREHOUSE_OPERATIONS,
+    "organization_admin": WAREHOUSE_OPERATIONS,
+    "warehouse_manager": WAREHOUSE_OPERATIONS,
+    "api_client": READ,
+}
+
+
+def require(action: Action):
+    def authorize(actor: Principal = Depends(authenticate)):
+        if action not in PERMISSIONS.get(actor.role, ()):
+            raise HTTPException(403, "Insufficient permission")
+        return actor
+    return authorize
+
+
 @router.get("/auth/me")
-async def me(actor: Principal = Depends(authenticate)):
+async def me(actor: Principal = Depends(require(Action.SELF_READ))):
     return actor
 
 
@@ -105,7 +146,7 @@ def tenant(actor, org_id):
 
 
 @router.get("/organizations/{org_id}")
-async def organization(org_id: UUID, request: Request, actor: Principal = Depends(authenticate)):
+async def organization(org_id: UUID, request: Request, actor: Principal = Depends(require(Action.ORGANIZATION_READ))):
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
         row = await (await db.execute("SELECT name FROM fulfillment.organizations WHERE id=%s",
@@ -115,10 +156,8 @@ async def organization(org_id: UUID, request: Request, actor: Principal = Depend
     return {"id": org_id, "name": row[0]}
 
 
-async def warehouse_access(db, actor, org_id, warehouse_id, *, change_status=False):
+async def warehouse_access(db, actor, org_id, warehouse_id):
     tenant(actor, org_id)
-    if change_status and actor.role not in ("super_admin", "organization_admin", "warehouse_manager"):
-        raise HTTPException(403, "Warehouse status permission required")
     row = await (await db.execute("""
         SELECT w.name,w.status FROM fulfillment.warehouses w
         WHERE w.organization_id=%s AND w.id=%s AND (%s OR EXISTS (
@@ -132,16 +171,16 @@ async def warehouse_access(db, actor, org_id, warehouse_id, *, change_status=Fal
 
 @router.get("/organizations/{org_id}/warehouses/{warehouse_id}")
 async def warehouse(org_id: UUID, warehouse_id: UUID, request: Request,
-                    actor: Principal = Depends(authenticate)):
+                    actor: Principal = Depends(require(Action.WAREHOUSE_READ))):
     async with request.app.state.db.connection() as db:
         return await warehouse_access(db, actor, org_id, warehouse_id)
 
 
 @router.patch("/organizations/{org_id}/warehouses/{warehouse_id}")
 async def change_warehouse(org_id: UUID, warehouse_id: UUID, body: WarehouseStatus,
-                           request: Request, actor: Principal = Depends(authenticate)):
+                           request: Request, actor: Principal = Depends(require(Action.WAREHOUSE_STATUS))):
     async with request.app.state.db.connection() as db:
-        result = await warehouse_access(db, actor, org_id, warehouse_id, change_status=True)
+        result = await warehouse_access(db, actor, org_id, warehouse_id)
         await db.execute("UPDATE fulfillment.warehouses SET status=%s WHERE organization_id=%s AND id=%s",
                          (body.status, org_id, warehouse_id))
     return {**result, "status": body.status}
