@@ -39,3 +39,11 @@ Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{
 - Each API process runs at most two concurrent Argon2id verifications. The current 64 MiB cost budgets approximately 128 MiB for concurrent password hashing per process. Redis admits 15 attempts per username and 60 per peer IP per 60-second window across replicas. Invalid credentials count toward both limits. Behind a proxy, configure the ASGI server to trust forwarded addresses only from that proxy.
 - API routes use the shared role-to-action matrix for permission checks, followed by tenant and warehouse assignment checks on the requested resource. The runtime database role cannot delete organizations or warehouses.
 - For a new non-demo client, run `docker compose run --rm --no-deps migrate python -m app.issue_key <organization-uuid>` in a private terminal. It prints the generated key once and stores its SHA-256 digest. Keys use the `ful_` prefix and 32 random bytes. The fixed North key above is a local interview fixture.
+
+## Warehouse inventory
+
+The demo seed creates 3 organizations, 10 warehouses and 100 products with SKUs. Each warehouse has its own location, service regions, priority and stock balances. Re-running the seed preserves adjustments and records opening stock once.
+
+Use `GET /organizations/{org_id}/skus` to find a SKU ID. Read its balance at `/organizations/{org_id}/warehouses/{warehouse_id}/inventory/{sku_id}`. POST `{"delta":-2,"reason":"Cycle count"}` to the balance URL plus `/adjustments`. The response includes a movement ID and the committed balance. Read the audit history at `/movements`. Organization admins and super admins can add warehouses and create products with one or more SKU codes. Warehouse managers can adjust their assigned stock. API clients have read access.
+
+**Decisions.** PostgreSQL derives available stock from on-hand and reserved quantities. A conditional row update serializes competing adjustments. A movement and its balance change commit together. Runtime permissions keep prior movements append-only. The per-username login limit bounds guessing across IP addresses. Repeated attempts against a known username can also temporarily block a legitimate login for the remainder of the 60-second window.

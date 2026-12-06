@@ -10,6 +10,7 @@ jobs:
       - run: docker compose up -d --build --wait --wait-timeout 180 api worker publisher scheduler
       - run: docker compose run --rm --no-deps migrate python -m app.seed
       - run: docker compose exec -T api python -m unittest discover -s tests
+      - run: docker compose run --rm --no-deps -v ./tests:/srv/tests:ro migrate python -m tests.seed_replay
       - name: Verify transaction, privileges and correlated delivery
         run: |
           correlation=$(docker compose exec -T api python -m tests.smoke | tail -1)

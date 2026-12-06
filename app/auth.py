@@ -63,8 +63,8 @@ async def login(body: Login, request: Request):
     ip = request.client.host if request.client else "unknown"
     user_digest = hashlib.sha256(body.username.encode()).hexdigest()
     try:
-        blocked = await request.app.state.redis.eval(
-            LOGIN_LIMIT, 2, f"login:ip:{ip}", f"login:user:{user_digest}", 60, 15)
+        blocked = await request.app.state.login_limit(
+            keys=[f"login:ip:{ip}", f"login:user:{user_digest}"], args=[60, 15])
     except RedisError:
         raise HTTPException(503, "Login temporarily unavailable")
     if blocked:
@@ -111,24 +111,27 @@ async def authenticate(request: Request, token: HTTPAuthorizationCredentials = D
 
 
 class Action(StrEnum):
+    INVENTORY_READ = "inventory.read"
+    INVENTORY_ADJUST = "inventory.adjust"
+    CATALOG_MANAGE = "catalog.manage"
     SELF_READ = "self.read"
     ORGANIZATION_READ = "organization.read"
     WAREHOUSE_READ = "warehouse.read"
     WAREHOUSE_STATUS = "warehouse.change_status"
 
 
-READ = frozenset((Action.SELF_READ, Action.ORGANIZATION_READ, Action.WAREHOUSE_READ))
-WAREHOUSE_OPERATIONS = READ | {Action.WAREHOUSE_STATUS}
+READ = frozenset((Action.SELF_READ, Action.ORGANIZATION_READ, Action.WAREHOUSE_READ, Action.INVENTORY_READ))
+WAREHOUSE_OPERATIONS = READ | {Action.WAREHOUSE_STATUS, Action.INVENTORY_ADJUST}
 PERMISSIONS = {
-    "super_admin": WAREHOUSE_OPERATIONS,
-    "organization_admin": WAREHOUSE_OPERATIONS,
+    "super_admin": WAREHOUSE_OPERATIONS | {Action.CATALOG_MANAGE},
+    "organization_admin": WAREHOUSE_OPERATIONS | {Action.CATALOG_MANAGE},
     "warehouse_manager": WAREHOUSE_OPERATIONS,
     "api_client": READ,
 }
 
 
 def require(action: Action):
-    def authorize(actor: Principal = Depends(authenticate)):
+    async def authorize(actor: Principal = Depends(authenticate)):
         if action not in PERMISSIONS.get(actor.role, ()):
             raise HTTPException(403, "Insufficient permission")
         return actor
@@ -156,17 +159,31 @@ async def organization(org_id: UUID, request: Request, actor: Principal = Depend
     return {"id": org_id, "name": row[0]}
 
 
-async def warehouse_access(db, actor, org_id, warehouse_id):
+WAREHOUSE_SCOPE = """
+    w.organization_id=%s AND w.id=%s AND (%s OR EXISTS (
+        SELECT 1 FROM fulfillment.warehouse_assignments a
+        WHERE a.warehouse_id=w.id AND a.principal_id=%s))
+"""
+WAREHOUSE_FIELDS = "w.name, w.status, w.address, w.regions, w.priority"
+
+
+def scope_params(actor, org_id, warehouse_id):
     tenant(actor, org_id)
-    row = await (await db.execute("""
-        SELECT w.name,w.status FROM fulfillment.warehouses w
-        WHERE w.organization_id=%s AND w.id=%s AND (%s OR EXISTS (
-          SELECT 1 FROM fulfillment.warehouse_assignments a
-          WHERE a.warehouse_id=w.id AND a.principal_id=%s))
-        """, (org_id, warehouse_id, actor.role != "warehouse_manager", actor.id))).fetchone()
+    return org_id, warehouse_id, actor.role != "warehouse_manager", actor.id
+
+
+def warehouse_result(row, org_id, warehouse_id):
     if not row:
         raise HTTPException(404, "Warehouse unavailable")
-    return {"id": warehouse_id, "organization_id": org_id, "name": row[0], "status": row[1]}
+    return {"id": warehouse_id, "organization_id": org_id, "name": row[0], "status": row[1],
+            "address": row[2], "regions": row[3], "priority": row[4]}
+
+
+async def warehouse_access(db, actor, org_id, warehouse_id):
+    row = await (await db.execute(
+        f"SELECT {WAREHOUSE_FIELDS} FROM fulfillment.warehouses w WHERE {WAREHOUSE_SCOPE}",
+        scope_params(actor, org_id, warehouse_id))).fetchone()
+    return warehouse_result(row, org_id, warehouse_id)
 
 
 @router.get("/organizations/{org_id}/warehouses/{warehouse_id}")
@@ -180,7 +197,7 @@ async def warehouse(org_id: UUID, warehouse_id: UUID, request: Request,
 async def change_warehouse(org_id: UUID, warehouse_id: UUID, body: WarehouseStatus,
                            request: Request, actor: Principal = Depends(require(Action.WAREHOUSE_STATUS))):
     async with request.app.state.db.connection() as db:
-        result = await warehouse_access(db, actor, org_id, warehouse_id)
-        await db.execute("UPDATE fulfillment.warehouses SET status=%s WHERE organization_id=%s AND id=%s",
-                         (body.status, org_id, warehouse_id))
-    return {**result, "status": body.status}
+        row = await (await db.execute(
+            f"UPDATE fulfillment.warehouses w SET status=%s WHERE {WAREHOUSE_SCOPE} RETURNING {WAREHOUSE_FIELDS}",
+            (body.status, *scope_params(actor, org_id, warehouse_id)))).fetchone()
+    return warehouse_result(row, org_id, warehouse_id)

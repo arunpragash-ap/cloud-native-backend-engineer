@@ -11,7 +11,8 @@ from redis.asyncio import Redis
 from anyio import CapacityLimiter
 
 from app.signing import KeyRing
-from app.auth import router
+from app.inventory import router as inventory_router
+from app.auth import LOGIN_LIMIT, router
 from app.common import correlation_id, database_check, log, pool
 
 
@@ -22,6 +23,7 @@ async def lifespan(app):
     app.state.db = pool()
     await app.state.db.open()
     app.state.redis = Redis.from_url(os.environ["REDIS_URL"], socket_timeout=2)
+    app.state.login_limit = app.state.redis.register_script(LOGIN_LIMIT)
     try:
         yield
     finally:
@@ -31,6 +33,7 @@ async def lifespan(app):
 
 app = FastAPI(title="Fulfillment API", lifespan=lifespan)
 app.include_router(router)
+app.include_router(inventory_router)
 
 
 @app.middleware("http")

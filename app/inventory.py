@@ -1,0 +1,137 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from psycopg.errors import ForeignKeyViolation, UniqueViolation
+from psycopg.rows import dict_row
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.auth import Action, Principal, require, tenant, warehouse_access
+
+router = APIRouter(prefix="/organizations/{org_id}")
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+PageSize = Annotated[int, Query(ge=1, le=200)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Product(Input):
+    name: Label
+    sku_codes: list[Label] = Field(min_length=1, max_length=100)
+
+
+class Warehouse(Input):
+    name: Label
+    address: Label
+    regions: list[Label] = Field(min_length=1, max_length=100)
+    priority: int = Field(default=100, ge=0, le=2147483647)
+
+
+class Adjustment(Input):
+    delta: int = Field(strict=True, ge=-2147483647, le=2147483647)
+    reason: Label
+
+
+@router.post("/products", status_code=201)
+async def product(org_id: UUID, body: Product, request: Request, actor: Principal = Depends(require(Action.CATALOG_MANAGE))):
+    tenant(actor, org_id)
+    try:
+        async with request.app.state.db.connection() as db:
+            product_id, = await (await db.execute(
+                "INSERT INTO fulfillment.products (organization_id,name) VALUES (%s,%s) RETURNING id",
+                (org_id, body.name))).fetchone()
+            rows = await (await db.execute("""
+                INSERT INTO fulfillment.skus (organization_id,product_id,code)
+                SELECT %s,%s,unnest(%s::text[]) RETURNING id,code
+            """, (org_id, product_id, body.sku_codes))).fetchall()
+    except UniqueViolation:
+        raise HTTPException(409, "Duplicate SKU code")
+    except ForeignKeyViolation:
+        raise HTTPException(404, "Organization unavailable")
+    return {"id": product_id, "name": body.name, "skus": [{"id": i, "code": c} for i, c in rows]}
+
+
+@router.get("/skus")
+async def skus(org_id: UUID, request: Request, limit: PageSize = 100, after: UUID | None = None,
+               actor: Principal = Depends(require(Action.INVENTORY_READ))):
+    tenant(actor, org_id)
+    async with request.app.state.db.connection() as db:
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute("""SELECT s.id,s.code,s.product_id,p.name AS product_name
+                FROM fulfillment.skus s JOIN fulfillment.products p
+                ON (p.organization_id,p.id)=(s.organization_id,s.product_id)
+                WHERE s.organization_id=%s AND (%s::uuid IS NULL OR s.id>%s)
+                ORDER BY s.id LIMIT %s""", (org_id, after, after, limit))
+            return await cur.fetchall()
+
+
+@router.post("/warehouses", status_code=201)
+async def create_warehouse(org_id: UUID, body: Warehouse, request: Request,
+                           actor: Principal = Depends(require(Action.CATALOG_MANAGE))):
+    tenant(actor, org_id)
+    try:
+        async with request.app.state.db.connection() as db:
+            row = await (await db.execute("""INSERT INTO fulfillment.warehouses
+                (id,organization_id,name,address,regions,priority) VALUES (gen_random_uuid(),%s,%s,%s,%s,%s)
+                RETURNING id""", (org_id, body.name, body.address, body.regions, body.priority))).fetchone()
+    except ForeignKeyViolation:
+        raise HTTPException(404, "Organization unavailable")
+    return {"id": row[0], "organization_id": org_id, "status": "active", **body.model_dump()}
+
+
+stock_path = "/warehouses/{warehouse_id}/inventory/{sku_id}"
+
+
+@router.get(stock_path)
+async def balance(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Request,
+                  actor: Principal = Depends(require(Action.INVENTORY_READ))):
+    async with request.app.state.db.connection() as db:
+        await warehouse_access(db, actor, org_id, warehouse_id)
+        # A catalog SKU has zero stock at a warehouse before its first adjustment.
+        row = await (await db.execute("""SELECT coalesce(i.on_hand,0),coalesce(i.reserved,0),coalesce(i.available,0)
+            FROM fulfillment.skus s LEFT JOIN fulfillment.inventory i
+            ON (i.organization_id,i.sku_id)=(s.organization_id,s.id) AND i.warehouse_id=%s
+            WHERE s.organization_id=%s AND s.id=%s""", (warehouse_id, org_id, sku_id))).fetchone()
+        if not row:
+            raise HTTPException(404, "SKU unavailable")
+        return dict(on_hand=row[0], reserved=row[1], available=row[2])
+
+
+@router.post(stock_path + "/adjustments", status_code=201)
+async def adjust(org_id: UUID, warehouse_id: UUID, sku_id: UUID, body: Adjustment, request: Request,
+                 actor: Principal = Depends(require(Action.INVENTORY_ADJUST))):
+    if body.delta == 0:
+        raise HTTPException(422, "Adjustment must be nonzero")
+    key = (org_id, warehouse_id, sku_id)
+    async with request.app.state.db.connection() as db:
+        await warehouse_access(db, actor, org_id, warehouse_id)
+        try:
+            await db.execute("""INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id)
+                                VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""", key)
+        except ForeignKeyViolation:
+            raise HTTPException(404, "SKU unavailable")
+        row = await (await db.execute("""UPDATE fulfillment.inventory SET on_hand=on_hand+%s
+            WHERE (organization_id,warehouse_id,sku_id)=(%s,%s,%s) AND available >= %s
+            RETURNING on_hand,reserved,available""", (body.delta, *key, -body.delta))).fetchone()
+        if not row:
+            raise HTTPException(409, "Adjustment exceeds available stock")
+        movement, = await (await db.execute("""INSERT INTO fulfillment.stock_movements
+            (organization_id,warehouse_id,sku_id,on_hand_delta,reason,actor_id)
+            VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""", (*key, body.delta, body.reason, actor.id))).fetchone()
+        return dict(movement_id=movement, on_hand=row[0], reserved=row[1], available=row[2])
+
+
+@router.get(stock_path + "/movements")
+async def movements(org_id: UUID, warehouse_id: UUID, sku_id: UUID, request: Request,
+                    before: int | None = None, limit: PageSize = 100,
+                    actor: Principal = Depends(require(Action.INVENTORY_READ))):
+    async with request.app.state.db.connection() as db:
+        await warehouse_access(db, actor, org_id, warehouse_id)
+        async with db.cursor(row_factory=dict_row) as cur:
+            await cur.execute("""SELECT id,on_hand_delta,reserved_delta,reason,actor_id,created_at
+                FROM fulfillment.stock_movements WHERE (organization_id,warehouse_id,sku_id)=(%s,%s,%s)
+                AND (%s::bigint IS NULL OR id<%s) ORDER BY id DESC LIMIT %s""",
+                              (org_id, warehouse_id, sku_id, before, before, limit))
+            return await cur.fetchall()

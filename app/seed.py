@@ -15,13 +15,35 @@ def main():
     hasher = PasswordHasher()
     with psycopg.connect(os.environ["DATABASE_URL"]) as db:
         db.execute("SELECT pg_advisory_xact_lock(805002)")
-        for name in ("north", "south"):
+        for org, warehouse_count, product_count in (("north", 4, 34), ("south", 3, 33), ("west", 3, 33)):
+            org_id = fixture(org)
             db.execute("INSERT INTO fulfillment.organizations VALUES (%s,%s) ON CONFLICT DO NOTHING",
-                       (fixture(name), name.title()))
-        for name, org in (("north-a", "north"), ("north-b", "north"), ("south-a", "south")):
-            db.execute("""INSERT INTO fulfillment.warehouses (id,organization_id,name)
-                          VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
-                       (fixture(name), fixture(org), name))
+                       (org_id, org.title()))
+            for index in range(warehouse_count):
+                name = f"{org}-{chr(ord('a') + index)}"
+                db.execute("""INSERT INTO fulfillment.warehouses AS w
+                    (id,organization_id,name,address,regions,priority) VALUES (%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (id) DO UPDATE SET address=excluded.address, regions=excluded.regions,
+                    priority=excluded.priority WHERE w.address IS NULL""",
+                    (fixture(name), org_id, name, f"{index + 1} Demo Way", [org, "central"], index + 1))
+            for index in range(product_count):
+                code = f"DEMO-{index + 1:03d}"
+                product_id = fixture(f"{org}-product-{index}")
+                sku_id = fixture(f"{org}-sku-{index}")
+                db.execute("""INSERT INTO fulfillment.products VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+                           (org_id, product_id, f"Sample item {index + 1}"))
+                db.execute("""INSERT INTO fulfillment.skus VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                           (org_id, sku_id, product_id, code))
+                for slot in range(warehouse_count):
+                    warehouse_id = fixture(f"{org}-{chr(ord('a') + slot)}")
+                    # The opening movement exists only when this run creates the balance.
+                    db.execute("""WITH opened AS (
+                        INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
+                        VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *
+                    ) INSERT INTO fulfillment.stock_movements
+                        (organization_id,warehouse_id,sku_id,on_hand_delta,reason)
+                        SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock' FROM opened""",
+                               (org_id, warehouse_id, sku_id, 10 + slot + index))
         for user, role, org in (("super", "super_admin", None), ("admin", "organization_admin", "north"),
                                 ("manager", "warehouse_manager", "north"),
                                 ("retired", "warehouse_manager", "north")):

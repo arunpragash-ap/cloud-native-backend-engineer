@@ -1,4 +1,5 @@
 """Exercise the live API against explicitly seeded Compose services."""
+import asyncio
 import os
 import time
 import unittest
@@ -92,7 +93,8 @@ class TenantAccessTest(unittest.TestCase):
         # An explicit expectation for each action makes additions require a test decision.
         everyone = {"super_admin", "organization_admin", "warehouse_manager", "api_client"}
         expected = {Action.SELF_READ: everyone, Action.ORGANIZATION_READ: everyone,
-                    Action.WAREHOUSE_READ: everyone, Action.WAREHOUSE_STATUS: everyone - {"api_client"}}
+                    Action.INVENTORY_READ: everyone, Action.INVENTORY_ADJUST: everyone - {"api_client"},
+                    Action.CATALOG_MANAGE: {"super_admin", "organization_admin"}, Action.WAREHOUSE_READ: everyone, Action.WAREHOUSE_STATUS: everyone - {"api_client"}}
         self.assertEqual(set(Action), set(expected))
         self.assertEqual(set(PERMISSIONS), everyone)
         for role in everyone:
@@ -100,10 +102,10 @@ class TenantAccessTest(unittest.TestCase):
             for action in Action:
                 with self.subTest(role=role, action=action):
                     if role in expected[action]:
-                        self.assertIs(require(action)(actor), actor)
+                        self.assertIs(asyncio.run(require(action)(actor)), actor)
                     else:
                         with self.assertRaises(HTTPException) as denied:
-                            require(action)(actor)
+                            asyncio.run(require(action)(actor))
                         self.assertEqual(denied.exception.status_code, 403)
 
     def test_rotation(self):
