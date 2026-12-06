@@ -33,7 +33,8 @@ async def run(role):
             if not isinstance(value, str) or not value or len(value) > 128 or "\x00" in value:
                 raise ValueError("invalid correlation header")
         except ValueError:
-            log("malformed_delivery", level="warning")
+            log("malformed_delivery", level="warning",
+                correlation_id=str(value)[:128] if value is not None else None)
             await message.reject(requeue=False)
             return
 

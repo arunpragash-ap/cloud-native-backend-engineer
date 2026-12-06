@@ -17,15 +17,18 @@ async def check():
     async with await aio_pika.connect(os.environ["BROKER_URL"], timeout=3) as broker:
         channel = await broker.channel(on_return_raises=True)
         await channel.declare_queue(QUEUE, durable=True)
-        for invalid_id in (None, "invalid-uuid"):
+        missing_header_id = str(uuid4())
+        for message_id, headers in (
+            ("invalid-uuid", {"x-correlation-id": correlation_id.get()}),
+            (missing_header_id, {}),
+        ):
             await channel.default_exchange.publish(
-                aio_pika.Message(b"{}", message_id=invalid_id,
-                                 headers={"x-correlation-id": correlation_id.get()}),
+                aio_pika.Message(b"{}", message_id=message_id, headers=headers),
                 routing_key=QUEUE, mandatory=True, timeout=3)
-        return {"id": await publish_check(channel)}
+        return {"id": await publish_check(channel), "rejected_id": missing_header_id}
 
 
-async def verify(message_id, correlation):
+async def verify(message_id, rejected_id, correlation):
     async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as db:
         async with asyncio.timeout(20):
             while True:
@@ -37,6 +40,10 @@ async def verify(message_id, correlation):
                     assert row == (correlation,)
                     break
                 await asyncio.sleep(0.2)
+        receipts = await db.execute(
+            "SELECT message_id FROM fulfillment.worker_receipts "
+            "WHERE correlation_id=%s OR message_id=%s", (correlation, rejected_id))
+        assert [str(row[0]) for row in await receipts.fetchall()] == [message_id]
         try:
             await db.execute("ALTER TABLE fulfillment.worker_receipts ADD COLUMN forbidden int")
         except psycopg.errors.InsufficientPrivilege:
@@ -51,5 +58,6 @@ if __name__ == "__main__":
         response = client.post("/check", headers={"X-Correlation-ID": correlation})
         response.raise_for_status()
         assert response.headers["X-Correlation-ID"] == correlation
-        asyncio.run(verify(response.json()["id"], correlation))
+        result = response.json()
+        asyncio.run(verify(result["id"], result["rejected_id"], correlation))
     print(correlation)

@@ -46,7 +46,7 @@ flowchart LR
 
 ## Domain event flows
 
-Publishers send persistent messages to the `fulfillment.events` topic exchange. Each arrow from the exchange identifies the event and its routing key. Consumers check business prerequisites using durable order and leg state. Each order event, including a leg event, increments `orders.version` under the order row lock in the outbox transaction.
+Declare shared RabbitMQ queues durable. Use exclusive queues for temporary consumers. Publishers send persistent messages to the `fulfillment.events` topic exchange. Each arrow from the exchange identifies the event and its routing key. Consumers check business prerequisites using durable order and leg state. Each order event, including a leg event, increments `orders.version` under the order row lock in the outbox transaction.
 
 ```mermaid
 flowchart LR
