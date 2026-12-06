@@ -78,3 +78,15 @@ class OrderIngestionTest(unittest.TestCase):
             self.assertEqual(self.submit(self.key, bad).status_code, 422)
         self.assertEqual(self.submit(self.key, channel="unknown").status_code, 422)
         self.assertEqual(self.submit(self.key).status_code, 201)
+
+    def test_database_rejects_unknown_status(self):
+        created = self.submit(self.key)
+        created.raise_for_status()
+        with psycopg.connect(os.environ["DATABASE_URL"]) as db:
+            with self.assertRaises(psycopg.errors.CheckViolation) as rejected, db.transaction():
+                db.execute("UPDATE fulfillment.orders SET status='teleported' WHERE id=%s",
+                           (created.json()["order_id"],))
+            self.assertEqual(rejected.exception.diag.constraint_name, "orders_status_lifecycle")
+            status, = db.execute("SELECT status FROM fulfillment.orders WHERE id=%s",
+                                 (created.json()["order_id"],)).fetchone()
+            self.assertEqual(status, "pending")
