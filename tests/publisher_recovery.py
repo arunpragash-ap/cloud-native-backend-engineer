@@ -129,7 +129,7 @@ async def verify():
         for lane in ("retry", "defer"):
             for delay in events.STEPS:
                 queue = await channel.get_queue(f"{sink.name}.{lane}.{delay}")
-                await queue.delete()
+                await queue.delete(if_unused=False, if_empty=False)
         await sink.delete()
         bad_id = str(uuid4())
         await channel.default_exchange.publish(aio_pika.Message(
