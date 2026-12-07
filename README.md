@@ -184,3 +184,28 @@ docker compose down -v
 A workload creates its own single-warehouse SKU and records opening stock in the ledger. Every order is submitted through nginx. The commands report HTTP and reservation latency, approximate broker-to-consumer lag, intake rate, reservation throughput, time to drain, terminal statuses and ledger totals. The load fixture is saved in the disposable database for post-run inspection until teardown.
 
 API, worker, publisher and scheduler replicas keep coordination state in PostgreSQL, RabbitMQ or Redis. Scale the API by request rate and latency. Scale workers by broker depth and oldest-job age. Each application process has a PostgreSQL pool capped at four connections and each worker has four handler slots by default. The two-API, two-worker, one-publisher, one-scheduler layout therefore caps application pools at 24 connections. Reserve headroom for migrations, diagnostics and failure recovery. Configure pool sizes or a transaction pooler before adding enough replicas to approach the database connection limit. See [architecture](docs/architecture.md).
+
+### Measured results
+
+The two workloads ran consecutively on December 7, 2026 in a Colima Linux ARM64 VM with 2 vCPUs, 3.81 GiB RAM and Docker Compose 5.8.1. The stack ran PostgreSQL 16, Redis 7, RabbitMQ 4, nginx 1.28, two API replicas, two workers, one publisher and one scheduler. The client ran in the same VM. The run used 24 concurrent requests, the default pool and worker settings, simulated providers, and no optional trace export. A temporary local TCP probe handled slow RabbitMQ startup.
+
+| Metric | Normal stock | Scarce SKU |
+| --- | ---: | ---: |
+| Orders submitted | 1,000 | 300 |
+| Opening stock | 1,000 | 50 |
+| Intake rate | 138.77 req/s | 141.31 req/s |
+| HTTP p95 | 582 ms | 443 ms |
+| Submission-to-reservation p95 | 6,350 ms | 1,691 ms |
+| Outbox-to-broker p95 | 6,339 ms | 1,690 ms |
+| Broker-to-reservation-worker p95 | 181 ms | 191 ms |
+| Reservation jobs/sec over the full run | 20.51 | 35.96 |
+| Drain after final HTTP response | 41.55 s | 6.22 s |
+| Delivered | 1,000 | 50 |
+| Insufficient stock | 0 | 250 |
+| HTTP or transport errors | 0 | 0 |
+| Outbox and operator metric queries p95 after drain | 6.67 ms | 3.17 ms |
+| Reconciliation SQL p95 after drain | 14.82 ms | 5.03 ms |
+
+All requests returned 201. The scarce orders that could not reserve stock later ended in `failed/insufficient_stock`. Each order had one reservation receipt. Both runs drained with zero reserved stock, and ledger totals matched inventory. The normal and scarce SKUs recorded 2,001 and 101 movements respectively, including opening stock.
+
+The measured delay concentrated in the single publisher's outbox backlog. The 1,000-order burst submitted work substantially faster than the full pipeline drained it. Adding publisher replicas is the first scaling change supported by these measurements. Broker-to-worker lag is approximate because a worker can receive a message before the publisher records broker confirmation in PostgreSQL. The query timings are 20 samples on retained data after drain and exclude active backlog and lock contention. The workload uses one SKU at one warehouse, immediate fake payment and shipment operations, one database and one broker on a shared VM. It does not establish sustained throughput or multi-AZ capacity.
