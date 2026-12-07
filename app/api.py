@@ -1,31 +1,34 @@
 import asyncio
 import os
-import re
 from contextlib import asynccontextmanager
-from uuid import uuid4
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 
 from anyio import CapacityLimiter
 
 from app.signing import KeyRing
-from app import compensation, failed_jobs, webhooks
+from app import compensation, failed_jobs, telemetry, webhooks
+from app.http_security import HttpSecurity
 from app.orders import router as order_router
 from app.inventory import router as inventory_router
 from app.auth import LOGIN_LIMIT, router
-from app.common import correlation_id, database_check, log, pool
+from app.common import database_check, pool
 
 
 @asynccontextmanager
 async def lifespan(app):
+    telemetry.configure_tracing("api")
     app.state.keyring = KeyRing.load()
     app.state.webhook_secret = webhooks.load_secret()
     app.state.login_slots = CapacityLimiter(2)
     app.state.db = pool()
     await app.state.db.open()
-    app.state.redis = Redis.from_url(os.environ["REDIS_URL"], socket_timeout=2)
+    credentials = {"password": os.environ["REDIS_PASSWORD"]} if "REDIS_PASSWORD" in os.environ else {}
+    app.state.redis = Redis.from_url(os.environ["REDIS_URL"], socket_timeout=2, **credentials)
     app.state.login_limit = app.state.redis.register_script(LOGIN_LIMIT)
     try:
         yield
@@ -43,18 +46,18 @@ app.include_router(compensation.router)
 app.include_router(failed_jobs.router)
 
 
-@app.middleware("http")
-async def correlate(request, call_next):
-    supplied = request.headers.get("x-correlation-id", "")
-    value = supplied if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", supplied) else str(uuid4())
-    token = correlation_id.set(value)
-    try:
-        response = await call_next(request)
-        response.headers["X-Correlation-ID"] = value
-        log("http_request", path=request.url.path, status=response.status_code)
-        return response
-    finally:
-        correlation_id.reset(token)
+app.add_middleware(CORSMiddleware, allow_origins=[
+    origin.strip() for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if origin.strip() and origin.strip() != "*"
+], allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "Idempotency-Key", "X-Correlation-ID"],
+    expose_headers=["X-Correlation-ID", "Idempotent-Replayed"])
+app.add_middleware(HttpSecurity)
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
 @app.get("/healthz")

@@ -144,4 +144,4 @@ async def delivery(pool, channel, message):
                 if due:
                     await apply_result(db, org, order, reference, True, correlation)
 
-    await events.delivery_attempt(channel, message, QUEUE, "invalid_payment_message", handle)
+    return await events.delivery_attempt(channel, message, QUEUE, "invalid_payment_message", handle)

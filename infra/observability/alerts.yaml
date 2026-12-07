@@ -1,0 +1,15 @@
+groups:
+  - name: fulfillment
+    rules:
+      - alert: FulfillmentOutboxParked
+        expr: max(fulfillment_outbox_parked{job="publisher"}) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A parked outbox row needs operator attention.
+      - alert: FulfillmentOutboxOrderBlocked
+        expr: max(fulfillment_outbox_blocked_events{job="publisher"}) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A parked event is blocking later versions of an order.

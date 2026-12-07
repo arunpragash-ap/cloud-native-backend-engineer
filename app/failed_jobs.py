@@ -80,8 +80,11 @@ async def delivery(pool, channel, message):
         except Exception:
             await asyncio.sleep(1)
             await message.reject(requeue=True)
-            return
+            return "handoff_error"
+        await message.ack()
+        return "retry"
     await message.ack()
+    return "processed"
 
 
 @router.get("/organizations/{org_id}/failed-jobs")

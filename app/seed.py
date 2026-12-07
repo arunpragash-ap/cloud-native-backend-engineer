@@ -99,6 +99,13 @@ async def seed_channel_orders():
                              (reference,))
             await db.execute("UPDATE fulfillment.scheduled_jobs SET next_run_at=now() WHERE job_type='ReconciliationSweep'")
 
+        for tenant in ("south", "west"):
+            name = f"demo-correlated-{tenant}"
+            correlated = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                    lines=[{"sku_id": fixture(f"{tenant}-sku-29"), "quantity": 1,
+                                            "unit_price_minor": 1250}])
+            await ingest(db, fixture(tenant), "storefront", correlated, name, name)
+
 
 def main():
     hasher = PasswordHasher()

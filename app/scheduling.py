@@ -2,7 +2,7 @@
 import json
 from uuid import UUID
 
-from app import events, payment, refunds, shipping
+from app import events, payment, refunds, shipping, telemetry
 from app.common import log
 
 BATCH = 100
@@ -10,7 +10,7 @@ PERIODS = {"OutboxRetention": 86400, "ReconciliationSweep": 60}
 
 
 async def claim_expiry(db, after_claim=None):
-    rows = await (await db.execute("""SELECT o.organization_id,o.id,o.allocation_attempt
+    rows = await (await db.execute("""SELECT o.organization_id,o.id,o.allocation_attempt,due.due_at
         FROM fulfillment.orders o CROSS JOIN LATERAL (
             SELECT min(r.expires_at) AS due_at FROM fulfillment.reservations r
             WHERE r.order_id=o.id AND r.attempt_version=o.allocation_attempt AND r.status='active'
@@ -21,8 +21,8 @@ async def claim_expiry(db, after_claim=None):
         ORDER BY due.due_at,o.id LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
     if rows and after_claim:
         await after_claim()
-    for org, order, attempt in rows:
-        claim = await db.execute("""UPDATE fulfillment.orders o SET expiry_queued_attempt=%s
+    for org, order, attempt, due_at in rows:
+        claim = await db.execute("""UPDATE fulfillment.orders o SET expiry_queued_attempt=%s,expiry_retry_after=now()+interval '5 minutes'
             WHERE o.id=%s AND o.status='inventory_reserved' AND o.allocation_attempt=%s
                 AND o.confirmed_payment_ref IS NULL AND o.expiry_queued_attempt IS DISTINCT FROM %s
                 AND EXISTS (SELECT 1 FROM fulfillment.reservations r
@@ -30,38 +30,41 @@ async def claim_expiry(db, after_claim=None):
             (attempt, order, attempt, attempt, attempt))
         if not claim.rowcount:
             continue
+        telemetry.claim_lag("expiry", due_at)
         key = f"{order}:{attempt}"
         await events.command(db, org, order, "ExpireReservation", key, payment.QUEUE,
                              {"attempt_version": attempt}, f"expiry:{key}")
 
 
 async def claim_payments(db):
-    rows = await (await db.execute("""SELECT p.organization_id,p.order_id,p.provider_ref
+    rows = await (await db.execute("""SELECT p.organization_id,p.order_id,p.provider_ref,p.ready_at
         FROM fulfillment.payments p JOIN fulfillment.orders o ON o.id=p.order_id
         WHERE p.ready_at<=now() AND p.status IN ('pending','unavailable') AND NOT p.completion_enqueued
         ORDER BY p.ready_at,p.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
-    for org, order, ref in rows:
-        claim = await db.execute("""UPDATE fulfillment.payments SET completion_enqueued=true
+    for org, order, ref, due_at in rows:
+        claim = await db.execute("""UPDATE fulfillment.payments SET completion_enqueued=true,completion_retry_after=now()+interval '5 minutes'
             WHERE provider_ref=%s AND ready_at<=now() AND status IN ('pending','unavailable') AND NOT completion_enqueued""",
             (ref,))
         if not claim.rowcount:
             continue
+        telemetry.claim_lag("payment", due_at)
         reference = str(ref)
         await events.command(db, org, order, "CompletePayment", reference, payment.QUEUE,
                              {"provider_ref": reference}, f"payment:{reference}")
 
 
 async def claim_shipments(db):
-    rows = await (await db.execute("""SELECT s.organization_id,s.order_id,s.provider_ref,s.status,o.shipping_scenario
+    rows = await (await db.execute("""SELECT s.organization_id,s.order_id,s.provider_ref,s.status,o.shipping_scenario,s.next_update_at
         FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
         WHERE s.next_update_at<=now() AND o.allocation_attempt=s.attempt_version
             AND o.status IN ('processing','shipped') AND s.status IN ('created','dispatched')
         ORDER BY s.next_update_at,s.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
-    for org, order, ref, status, scenario in rows:
-        claim = await db.execute("""UPDATE fulfillment.shipments SET next_update_at=NULL
+    for org, order, ref, status, scenario, due_at in rows:
+        claim = await db.execute("""UPDATE fulfillment.shipments SET next_update_at=NULL,poll_retry_after=now()+interval '5 minutes'
             WHERE provider_ref=%s AND next_update_at<=now() AND status=%s""", (ref, status))
         if not claim.rowcount:
             continue
+        telemetry.claim_lag("shipment", due_at)
         target = "failed" if scenario == "fail" else ("dispatched" if status == "created" else "delivered")
         await events.command(db, org, order, "UpdateShipment", f"{ref}:{status}", shipping.FULFILLMENT,
                              {"provider_ref": str(ref), "expected": status, "target": target}, f"shipment:{ref}")
@@ -74,6 +77,7 @@ async def claim_periodic(db):
                 AND e.published_at IS NULL AND e.publish_failed_at IS NULL
         ) ORDER BY j.next_run_at,j.job_type FOR UPDATE OF j SKIP LOCKED""")).fetchall()
     for name, scheduled_at in rows:
+        telemetry.claim_lag(name, scheduled_at)
         key = scheduled_at.isoformat()
         await events.command(db, None, None, name, key, events.MAINTENANCE, {}, f"{name}:{key}")
         await db.execute("""UPDATE fulfillment.scheduled_jobs SET next_run_at=now()+make_interval(secs => %s)
@@ -99,7 +103,9 @@ async def reconcile_refunds(db):
                 AND e.published_at IS NULL AND e.publish_failed_at IS NULL
         ) ORDER BY r.reconcile_after,r.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
     for org, order, ref, due in rows:
-        claim = await db.execute("""UPDATE fulfillment.refund_operations SET reconcile_after=now()+interval '2 minutes'
+        claim = await db.execute("""UPDATE fulfillment.refund_operations
+            SET reconcile_attempts=reconcile_attempts+1,
+                reconcile_after=now()+make_interval(mins => least(60, 4 * (1 << least(reconcile_attempts,4))))
             WHERE provider_ref=%s AND status='pending' AND reconcile_after=%s""", (ref, due))
         if not claim.rowcount:
             continue
@@ -115,7 +121,7 @@ async def reconcile_orders(db):
                 SELECT 1 FROM fulfillment.shipments s JOIN fulfillment.warehouses w
                     ON (s.organization_id,s.warehouse_id)=(w.organization_id,w.id)
                 WHERE s.order_id=o.id AND s.attempt_version=o.allocation_attempt AND
-                    (s.status='failed' OR (o.status='processing' AND s.status='created' AND w.status='offline'
+                    ((s.status='failed' AND NOT s.failure_settled) OR (o.status='processing' AND s.status='created' AND w.status='offline'
                         AND s.created_at<=now()-interval '1 minute'))
             )
         ORDER BY o.reconcile_after,o.id LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
@@ -127,6 +133,65 @@ async def reconcile_orders(db):
             continue
         await events.command(db, org, order, "ReconcileOrder", f"{order}:{attempt}:{due.isoformat()}",
                              shipping.FULFILLMENT, {"attempt_version": attempt}, f"order-reconcile:{order}")
+
+
+async def redrive_scheduled(db):
+    rows = await (await db.execute("""WITH overdue AS (
+        SELECT 'ExpireReservation' AS job,o.id AS order_id,o.id AS subject,
+            o.allocation_attempt AS attempt,'' AS state,
+            coalesce(o.expiry_retry_after,min(r.expires_at)+interval '5 minutes') AS due_at
+        FROM fulfillment.orders o JOIN fulfillment.reservations r
+            ON r.order_id=o.id AND r.attempt_version=o.allocation_attempt AND r.status='active'
+        WHERE o.status='inventory_reserved' AND o.confirmed_payment_ref IS NULL
+            AND o.expiry_queued_attempt=o.allocation_attempt
+            AND r.expires_at<=now()-interval '5 minutes'
+        GROUP BY o.id
+        UNION ALL
+        SELECT 'CompletePayment',p.order_id,p.provider_ref,p.attempt_version,'',
+            coalesce(p.completion_retry_after,p.ready_at+interval '5 minutes')
+        FROM fulfillment.payments p WHERE p.completion_enqueued AND p.status IN ('pending','unavailable')
+            AND p.ready_at<=now()-interval '5 minutes'
+        UNION ALL
+        SELECT 'UpdateShipment',s.order_id,s.provider_ref,s.attempt_version,s.status,
+            coalesce(s.poll_retry_after,coalesce(s.dispatched_at,s.created_at)+interval '5 minutes')
+        FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
+        WHERE o.status IN ('processing','shipped') AND o.allocation_attempt=s.attempt_version
+            AND o.shipping_scenario<>'timeout' AND s.status IN ('created','dispatched') AND s.next_update_at IS NULL
+    ) SELECT o.organization_id,o.id,j.subject,j.job,j.attempt,j.state,j.due_at,o.shipping_scenario
+        FROM overdue j JOIN fulfillment.orders o ON o.id=j.order_id
+        WHERE j.due_at<=now() AND NOT EXISTS (
+            SELECT 1 FROM fulfillment.outbox e WHERE e.order_id=j.order_id AND e.event_type=j.job
+                AND e.published_at IS NULL AND e.publish_failed_at IS NULL AND (
+                    (j.job='ExpireReservation' AND e.payload->>'attempt_version'=j.attempt::text) OR
+                    (j.job='CompletePayment' AND e.payload->>'provider_ref'=j.subject::text) OR
+                    (j.job='UpdateShipment' AND e.payload->>'provider_ref'=j.subject::text
+                        AND e.payload->>'expected'=j.state)
+                )
+        ) ORDER BY j.due_at,j.order_id,j.subject LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
+    for org, order, subject, job, attempt, state, due, scenario in rows:
+        if job == "ExpireReservation":
+            claim = await db.execute("""UPDATE fulfillment.orders SET expiry_retry_after=now()+interval '5 minutes'
+                WHERE id=%s AND status='inventory_reserved' AND allocation_attempt=%s
+                    AND (expiry_retry_after IS NULL OR expiry_retry_after<=now())""", (order, attempt))
+            queue, payload = payment.QUEUE, {"attempt_version": attempt}
+        elif job == "CompletePayment":
+            claim = await db.execute("""UPDATE fulfillment.payments
+                SET completion_retry_after=now()+interval '5 minutes'
+                WHERE provider_ref=%s AND status IN ('pending','unavailable')
+                    AND (completion_retry_after IS NULL OR completion_retry_after<=now())""", (subject,))
+            queue, payload = payment.QUEUE, {"provider_ref": str(subject)}
+        else:
+            claim = await db.execute("""UPDATE fulfillment.shipments SET poll_retry_after=now()+interval '5 minutes'
+                WHERE provider_ref=%s AND status=%s AND next_update_at IS NULL
+                    AND (poll_retry_after IS NULL OR poll_retry_after<=now())""", (subject, state))
+            target = "failed" if scenario == "fail" else ("dispatched" if state == "created" else "delivered")
+            queue = shipping.FULFILLMENT
+            payload = {"provider_ref": str(subject), "expected": state, "target": target}
+        if claim.rowcount:
+            telemetry.claim_lag({"ExpireReservation": "expiry", "CompletePayment": "payment",
+                                 "UpdateShipment": "shipment"}[job], due)
+            key = f"{subject}:{attempt}:{state}:{due.isoformat()}"
+            await events.command(db, org, order, job, key, queue, payload, f"scheduled-redrive:{subject}")
 
 
 async def reconcile_inventory(db, sweep_id):
@@ -166,10 +231,11 @@ async def maintain(pool, channel, message):
                 findings = await reconcile_inventory(db, message_id)
                 await reconcile_refunds(db)
                 await reconcile_orders(db)
+                await redrive_scheduled(db)
         for org, warehouse, sku, expected_stock, actual_stock, expected_held, actual_held in findings:
             log("inventory_reconciliation_drift", level="warning", organization_id=str(org),
                 warehouse_id=str(warehouse), sku_id=str(sku), sweep_id=str(message_id),
                 ledger_on_hand=expected_stock, on_hand=actual_stock,
                 ledger_reserved=expected_held, reserved=actual_held)
 
-    await events.delivery_attempt(channel, message, events.MAINTENANCE, "unsupported_command", handle)
+    return await events.delivery_attempt(channel, message, events.MAINTENANCE, "unsupported_command", handle)

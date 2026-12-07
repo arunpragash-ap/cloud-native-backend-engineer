@@ -4,9 +4,10 @@ jobs:
   compose:
     runs-on: ubuntu-latest
     env:
-      COMPOSE_FILE: compose.yaml:tests/compose.ci.yaml
+      COMPOSE_FILE: compose.yaml:compose.telemetry.yaml:tests/compose.ci.yaml
     steps:
       - uses: actions/checkout@v4
+      - run: docker compose up -d otel-collector prometheus
       - run: docker compose up -d --build --wait --wait-timeout 180 api worker publisher scheduler
       - run: docker compose run --rm --no-deps migrate python -m app.seed
       - run: docker compose exec -T api python -m unittest discover -s tests
@@ -62,6 +63,22 @@ jobs:
           docker compose kill -s SIGUSR1 worker publisher scheduler
           docker compose exec -T api python -m tests.live_health stalled
           docker compose exec -T api python -m tests.live_health healthy
+      - name: Verify bounded refund recovery and overdue scheduled redrive
+        run: |
+          docker compose stop scheduler
+          docker compose exec -T api python -m tests.reconciliation_recovery setup
+          docker compose up -d --wait --wait-timeout 90 scheduler
+          docker compose exec -T api python -m tests.reconciliation_recovery verify
+      - name: Verify telemetry and security across replicas
+        run: |
+          docker compose up -d --wait --wait-timeout 90 --scale api=2 --scale publisher=2 --scale scheduler=2 api publisher scheduler
+          docker compose exec -T api python -m tests.telemetry_live security
+          docker compose stop publisher
+          docker compose exec -T api python -m tests.telemetry_live stage
+          docker compose up -d --wait --wait-timeout 90 --scale publisher=2 publisher
+          docker compose exec -T api python -m tests.telemetry_live backlog
+          docker compose logs --no-log-prefix otel-collector | python3 tests/trace_export.py
+          if docker compose logs api | grep -F 'ci-secret-never-log'; then exit 1; fi
       - if: failure()
         run: docker compose logs
       - if: always()

@@ -55,6 +55,8 @@ async def on_shipment_failure(db, org, order, attempt, correlation):
     await void_undispatched(db, org, order, attempt)
     await payment.release(db, org, order, attempt, "Compensation stock release", correlation, include_committed=True)
     await settle_failed_shipments(db, org, order, correlation)
+    await db.execute("""UPDATE fulfillment.shipments SET failure_settled=true
+        WHERE order_id=%s AND attempt_version=%s AND status='failed' AND NOT failure_settled""", (order, attempt))
 
 
 async def replace_offline_allocation(db, org, order, state, correlation):

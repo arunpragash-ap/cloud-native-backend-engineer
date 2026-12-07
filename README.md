@@ -138,6 +138,30 @@ A paid order whose warehouse goes offline before dispatch can move to a new allo
 
 The scheduler checks for expired unpaid holds, delayed payment results and due shipment status updates every second. It queues each occurrence in the same transaction as its claim using `FOR UPDATE SKIP LOCKED`, so a scheduler that dies mid-claim leaves the work available for another replica. Run two schedulers locally with `docker compose up -d --scale scheduler=2 scheduler`.
 
-A sweep runs every minute. It resends refunds pending for two minutes using the original provider reference, settles failed shipment legs, and rechecks processing orders with an offline warehouse and an undispatched shipment at least a minute old. An eligible paid order is reallocated using committed holds, or compensated if no replacement can fill it. The `demo-reconciliation-refund` fixture simulates a missing refund delivery and is refunded by the sweep.
+A sweep runs every minute. It resends stale refunds using the original provider reference. Refund checks back off from two minutes to a one-hour maximum. A provider amount mismatch leaves the refund visible as `needs_attention` and stops automatic resends. After repairing the cause, an administrator can replay the failed job. The sweep also restores overdue expiry, delayed-payment and automatic shipment occurrences after five minutes when no matching command is waiting to publish. It settles failed legs and rechecks processing orders with an offline warehouse and an undispatched shipment at least a minute old. An eligible paid order is reallocated using committed holds, or compensated if no replacement can fill it. The `demo-reconciliation-refund` fixture simulates a missing refund delivery and is refunded by the sweep.
 
 The sweep compares stock movement deltas with inventory balances in one PostgreSQL snapshot. Differences appear in structured `inventory_reconciliation_drift` logs and in `fulfillment.inventory_reconciliation_findings`. The sweep leaves the ledger and balances untouched. Daily retention removes only confirmed outbox rows older than seven days. Consumer and webhook receipts are kept indefinitely in this demo, so replay within the seven-day window still deduplicates and the audit consumer can follow older orders.
+
+
+## Telemetry and request security
+
+Run the optional telemetry services and traced application with:
+
+```sh
+docker compose -f compose.yaml -f compose.telemetry.yaml up -d --build
+```
+
+Prometheus is bound to `127.0.0.1:9090` by default. It discovers API, worker, publisher and scheduler replicas separately and scrapes RabbitMQ per-queue metrics. The OpenTelemetry Collector receives OTLP traces and prints them to its local logs. Filter `docker compose -f compose.yaml -f compose.telemetry.yaml logs otel-collector` by trace ID to follow the API request, outbox publish and worker. The API accepts W3C trace context and stores the outgoing trace parent with the outbox row. Correlated application logs include the trace ID while payloads and credentials stay out of spans and metrics.
+
+| Signal | PromQL example |
+| --- | --- |
+| Queue depth | `sum by (queue) (rabbitmq_queue_messages)` |
+| API p95 | `histogram_quantile(0.95, sum by (le) (rate(fulfillment_http_duration_seconds_bucket[5m])))` |
+| API server error rate | `sum(rate(fulfillment_http_duration_seconds_count{status=~"5.."}[5m]))` |
+| Completed jobs/sec per worker | `sum by (instance) (rate(fulfillment_worker_job_duration_seconds_count{outcome="processed"}[5m]))` |
+| Pending and oldest unpublished outbox row | `max(fulfillment_outbox_pending)`, `max(fulfillment_outbox_oldest_pending_seconds)` |
+| Scheduler claim lag p95 | `histogram_quantile(0.95, sum by (le, exported_job) (rate(fulfillment_scheduler_claim_lag_seconds_bucket[5m])))` |
+
+The pending outbox gauge includes leased rows and excludes parked rows. Use `max` across replicas because they sample the same PostgreSQL data. The park and blocked-order rules appear in Prometheus Alerts. Find the event ID in the publisher's `outbox_publish_parked` log, repair the cause such as a missing RabbitMQ binding, and call `POST /outbox/{event_id}/republish` with a super-admin token. Subsequent versions resume after the broker confirms publication of the predecessor.
+
+Compose injects `REDIS_PASSWORD` into the API and Redis and uses `requirepass`. The value in `.env.example` is for the local demo. Login limits are shared through Redis across API replicas. The API rejects bodies larger than `MAX_REQUEST_BYTES` (64 KiB by default), including chunked webhooks, before signature or JSON validation. Configure browser access with the comma-separated `CORS_ALLOWED_ORIGINS` allowlist. Swagger uses the API's origin.

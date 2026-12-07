@@ -3,6 +3,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
 
 class ProcessHealth:
     def __init__(self, role):
@@ -30,6 +32,12 @@ class ProcessHealth:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/metrics":
+                    self.send_response(200)
+                    self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+                    self.end_headers()
+                    self.wfile.write(generate_latest())
+                    return
                 if self.path != "/healthz":
                     self.send_error(404)
                     return

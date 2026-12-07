@@ -46,8 +46,22 @@ services:
       retries: 30
   redis:
     image: redis:7-alpine
+    user: redis
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-local_redis}"
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$REDIS_PASSWORD" in
+          ""|*[!a-zA-Z0-9._~-]*) echo "Invalid Redis password format" >&2; exit 1 ;;
+        esac
+        umask 077
+        config=$$(mktemp)
+        printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > "$$config"
+        exec redis-server "$$config"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -qx PONG"]
       interval: 3s
       timeout: 2s
       retries: 20
@@ -68,6 +82,9 @@ services:
     <<: *app
     environment:
       <<: *runtime
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-local_redis}"
+      MAX_REQUEST_BYTES: "${MAX_REQUEST_BYTES:-65536}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-}"
       DEMO_SHIPPING_SCENARIOS: "${DEMO_SHIPPING_SCENARIOS:-true}"
       DEMO_PAYMENT_SCENARIOS: "${DEMO_PAYMENT_SCENARIOS:-true}"
     volumes: ["jwtkeys:/run/fulfillment-keys:ro"]

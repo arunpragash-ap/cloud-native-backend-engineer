@@ -108,4 +108,4 @@ async def delivery(pool, channel, message, *, before_transition=None, after_comm
         if applied and after_commit:
             await after_commit()
 
-    await events.delivery_attempt(channel, message, CONSUMER, "invalid_event", handle)
+    return await events.delivery_attempt(channel, message, CONSUMER, "invalid_event", handle)

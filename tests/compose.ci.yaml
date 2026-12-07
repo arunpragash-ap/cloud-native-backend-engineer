@@ -6,6 +6,9 @@ services:
     environment:
       BROKER_URL: amqp://fulfillment:${BROKER_PASSWORD:-local_broker}@rabbitmq/
   api:
+    environment:
+      CORS_ALLOWED_ORIGINS: https://console.example.test
+    ports: !reset []
     volumes: *tests
   worker:
     volumes: *tests

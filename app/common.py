@@ -8,6 +8,8 @@ from uuid import uuid4
 import aio_pika
 from psycopg_pool import AsyncConnectionPool
 
+from app.telemetry import trace_id
+
 correlation_id = ContextVar("correlation_id", default=None)
 QUEUE = "foundation.check"
 
@@ -15,7 +17,8 @@ QUEUE = "foundation.check"
 def log(event, level="info", **fields):
     print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(),
                       "level": level, "role": os.getenv("PROCESS_ROLE", "api"),
-                      "replica": socket.gethostname(), "event": event, "correlation_id": correlation_id.get(), **fields}), flush=True)
+                      "replica": socket.gethostname(), "event": event, "correlation_id": correlation_id.get(),
+                      "trace_id": trace_id(), **fields}), flush=True)
 
 
 def pool():

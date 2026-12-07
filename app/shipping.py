@@ -74,7 +74,7 @@ async def reconcile_order(db, org, order, attempt, correlation):
     if not state or state[0] not in ("processing", "shipped") or state[1] != attempt:
         return
     failed = await (await db.execute("""SELECT 1 FROM fulfillment.shipments
-        WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status='failed' LIMIT 1""",
+        WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status='failed' AND NOT failure_settled LIMIT 1""",
         (org, order, attempt))).fetchone()
     if failed:
         await compensation.on_shipment_failure(db, org, order, attempt, correlation)
@@ -110,7 +110,7 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
         await consume_stock(db, org, order, attempt, warehouse, correlation)
         delay = {"success": 2, "delay": 5, "outage": 5}.get(state[2])
         await db.execute("""UPDATE fulfillment.shipments SET status='dispatched',dispatched_at=clock_timestamp(),
-            next_update_at=clock_timestamp()+make_interval(secs => %s) WHERE provider_ref=%s""", (delay, reference))
+            next_update_at=clock_timestamp()+make_interval(secs => %s),poll_retry_after=NULL WHERE provider_ref=%s""", (delay, reference))
         await db.execute("UPDATE fulfillment.orders SET status='shipped' WHERE id=%s", (order,))
         await events.append_event(db, org, order, "ShipmentDispatched", payload, correlation)
     if target in ("delivered", "failed"):
@@ -163,4 +163,4 @@ async def delivery(pool, channel, message, queue):
                     (event_id,organization_id,order_id,provider_ref) VALUES (%s,%s,%s,%s)
                     ON CONFLICT DO NOTHING""", (UUID(message.message_id), org, order, reference))
 
-    await events.delivery_attempt(channel, message, queue, "invalid_shipment_message", handle)
+    return await events.delivery_attempt(channel, message, queue, "invalid_shipment_message", handle)

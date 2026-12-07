@@ -114,3 +114,12 @@ IF (SELECT count(*) FROM fulfillment.scheduled_jobs WHERE next_run_at IS NOT NUL
 THEN RAISE EXCEPTION 'bad scheduler migration'; END IF;
 END $$;
 SQL
+sql < db/018_scheduled_recovery.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.refund_operations WHERE status='refunded' AND reconcile_attempts=0
+       AND attention_message_id IS NULL) <> 1
+   OR (SELECT count(*) FROM fulfillment.shipments WHERE NOT failure_settled AND poll_retry_after IS NULL) <> 1
+THEN RAISE EXCEPTION 'bad scheduled recovery migration'; END IF;
+END $$;
+SQL
