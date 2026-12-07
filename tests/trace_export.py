@@ -12,13 +12,15 @@ def verify(logs):
         if not re.search(r"Trace ID\s*:\s*" + TRACE_ID, block):
             continue
         name = re.search(r"Name\s*:\s*(.+)", block)
-        span = re.search(r"Span ID\s*:\s*(\w+)", block)
+        span = re.search(r"^[ \t]*(?:Span )?ID[ \t]*:[ \t]*(\w+)", block, re.MULTILINE)
         parent = re.search(r"Parent ID\s*:\s*(\w+)", block)
         if name and span and parent:
             by_name.setdefault(name[1], []).append((span[1], parent[1]))
-    request = by_name["POST /organizations/{org_id}/orders"][0][0]
-    producers = {span for span, parent in by_name["outbox publish"] if parent == request}
-    assert producers and any(parent in producers for _, parent in by_name["process reservation"]), by_name
+    requests = by_name.get("POST /organizations/{org_id}/orders", [])
+    assert requests, by_name
+    request = requests[0][0]
+    producers = {span for span, parent in by_name.get("outbox publish", []) if parent == request}
+    assert producers and any(parent in producers for _, parent in by_name.get("process reservation", [])), by_name
     print("Collector received linked API, outbox publisher and reservation worker spans.")
 
 

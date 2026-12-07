@@ -40,7 +40,7 @@ services:
     volumes: ["mqdata:/var/lib/rabbitmq"]
     healthcheck:
       # Let the broker create the cookie before the CLI uses it.
-      test: ["CMD-SHELL", "test -s /var/lib/rabbitmq/.erlang.cookie && exec su-exec rabbitmq rabbitmq-diagnostics -q ping"]
+      test: ["CMD-SHELL", "test -s /var/lib/rabbitmq/.erlang.cookie && exec su-exec rabbitmq rabbitmq-diagnostics -q check_port_listener 5672"]
       interval: 5s
       timeout: 5s
       retries: 30
