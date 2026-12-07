@@ -39,8 +39,8 @@ services:
       RABBITMQ_DEFAULT_PASS: ${BROKER_PASSWORD:-local_broker}
     volumes: ["mqdata:/var/lib/rabbitmq"]
     healthcheck:
-      # Let the broker create the cookie before the CLI uses it.
-      test: ["CMD-SHELL", "test -s /var/lib/rabbitmq/.erlang.cookie && exec su-exec rabbitmq rabbitmq-diagnostics -q check_port_listener 5672"]
+      # Probe the AMQP listener without starting another Erlang VM.
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/5672"]
       interval: 5s
       timeout: 5s
       retries: 30

@@ -23,7 +23,7 @@ def verify():
                 return result
 
             before = snapshot()
-            seed()
+            seed(small=True)
             assert snapshot() == before, "Re-seeding changed adjusted inventory or its movement history"
         finally:
             client.post(path + "/adjustments", json={"delta": -3, "reason": "Restore seed check"}).raise_for_status()

@@ -1,4 +1,5 @@
 """Install the local interview fixtures explicitly, using the migration role."""
+import argparse
 import asyncio
 import hashlib
 import json
@@ -71,33 +72,12 @@ async def seed_channel_orders():
                                    organization_id=str(org), order_id=str(order), order_version=1,
                                    business_key=None, payload=payload)).encode()
             await db.execute("""INSERT INTO fulfillment.failed_jobs
-                (id,organization_id,consumer,message_id,body,headers,reason,retries)
-                VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3) ON CONFLICT (id) DO NOTHING""",
+                (id,organization_id,consumer,message_id,body,headers,reason,retries,is_demo_fixture)
+                VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3,true) ON CONFLICT (id) DO NOTHING""",
                 (fixture("demo-failed-audit"), org, events.AUDIT, event_id, body,
                  Jsonb({"x-correlation-id": "demo-failed-audit"})))
 
-        # Create a late capture with a pending refund and simulate loss of its first delivery.
-        name = "demo-reconciliation-refund"
-        timeout_order = Submission(external_order_id=name, delivery_region="central", currency="USD",
-                                   payment_scenario="timeout", shipping_scenario="timeout",
-                                   lines=[{"sku_id": fixture("north-sku-16"), "quantity": 1,
-                                           "unit_price_minor": 1250}])
-        order, replay = await ingest(db, org, "storefront", timeout_order, name, name)
-        if not replay:
-            event_id, = await (await db.execute("""SELECT event_id FROM fulfillment.outbox
-                WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
-            await reservation.reserve(db, org, order, event_id, 1, {"channel": "storefront"}, name)
-            await payment.verify_payment(db, org, order, 1, name)
-            reference, = await (await db.execute("""SELECT provider_ref FROM fulfillment.payments
-                WHERE order_id=%s""", (order,))).fetchone()
-            await db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (order,))
-            await payment.expire(db, org, order, 1, name)
-            await payment.apply_result(db, org, order, reference, True, name)
-            await db.execute("""DELETE FROM fulfillment.outbox WHERE organization_id=%s
-                AND event_type='RefundPayment' AND business_key=%s""", (org, str(reference)))
-            await db.execute("UPDATE fulfillment.refund_operations SET reconcile_after=now() WHERE provider_ref=%s",
-                             (reference,))
-            await db.execute("UPDATE fulfillment.scheduled_jobs SET next_run_at=now() WHERE job_type='ReconciliationSweep'")
+        await seed_refund(db, org, "demo-reconciliation-refund", wake_sweep=True)
 
         for tenant in ("south", "west"):
             name = f"demo-correlated-{tenant}"
@@ -107,7 +87,111 @@ async def seed_channel_orders():
             await ingest(db, fixture(tenant), "storefront", correlated, name, name)
 
 
-def main():
+async def order_event(db, order, event_type):
+    return await (await db.execute("""SELECT event_id,kind,event_type,schema_version,organization_id,order_id,
+        order_version,business_key,payload FROM fulfillment.outbox WHERE order_id=%s AND event_type=%s""",
+        (order, event_type))).fetchone()
+
+
+async def hold_demo_delivery(db, org, order, event_type, consumer, name):
+    row = await order_event(db, order, event_type)
+    if not row:
+        return
+    event_id, *values = row
+    fields = ("kind", "event_type", "schema_version", "organization_id", "order_id", "order_version",
+              "business_key", "payload")
+    event = dict(zip(fields, values, strict=True))
+    # Pause one demo delivery while preserving the real envelope for operator replay.
+    await db.execute("UPDATE fulfillment.outbox SET published_at=now() WHERE event_id=%s", (event_id,))
+    if event["kind"] == "event":
+        await db.execute("""INSERT INTO fulfillment.event_receipts
+            (consumer,event_id,order_id,order_version,event_type,canonical_payload)
+            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+            (events.AUDIT, event_id, order, event["order_version"], event_type, Jsonb(events.canonical(event))))
+    await db.execute("""INSERT INTO fulfillment.failed_jobs
+        (id,organization_id,consumer,message_id,body,headers,reason,retries,is_demo_fixture)
+        VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3,true) ON CONFLICT (id) DO NOTHING""",
+        (fixture(name), org, consumer, event_id, json.dumps(event, default=str).encode(),
+         Jsonb({"x-correlation-id": name})))
+
+
+async def seed_refund(db, org, name, *, wake_sweep):
+    order_body = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                            payment_scenario="timeout", shipping_scenario="timeout",
+                            lines=[{"sku_id": fixture("north-sku-16"), "quantity": 1, "unit_price_minor": 1250}])
+    order, replay = await ingest(db, org, "storefront", order_body, name, name)
+    if replay:
+        return
+    created = await order_event(db, order, "OrderCreated")
+    await reservation.reserve(db, org, order, created[0], 1, {"channel": "storefront"}, name)
+    await payment.verify_payment(db, org, order, 1, name)
+    reference, = await (await db.execute("SELECT provider_ref FROM fulfillment.payments WHERE order_id=%s",
+                                         (order,))).fetchone()
+    await db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (order,))
+    await payment.expire(db, org, order, 1, name)
+    await payment.apply_result(db, org, order, reference, True, name)
+    if wake_sweep:
+        await db.execute("""DELETE FROM fulfillment.outbox WHERE organization_id=%s
+            AND event_type='RefundPayment' AND business_key=%s""", (org, str(reference)))
+        await db.execute("UPDATE fulfillment.refund_operations SET reconcile_after=now() WHERE provider_ref=%s",
+                         (reference,))
+        await db.execute("UPDATE fulfillment.scheduled_jobs SET next_run_at=now() WHERE job_type='ReconciliationSweep'")
+    else:
+        await hold_demo_delivery(db, org, order, "RefundPayment", "compensation", name)
+        await db.execute("""UPDATE fulfillment.refund_operations SET reconcile_after=now()+interval '1 day'
+            WHERE provider_ref=%s""", (reference,))
+
+
+async def seed_review_orders():
+    async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as db:
+        org = fixture("north")
+        async with db.transaction():
+            for state in ("pending", "reserved", "confirmed", "shipped", "failed"):
+                name = f"demo-{state}-review"
+                body = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                  payment_scenario={"reserved": "timeout", "failed": "fail"}.get(state, "success"),
+                                  shipping_scenario="timeout", lines=[{"sku_id": fixture("north-sku-19"),
+                                                                      "quantity": 1, "unit_price_minor": 1250}])
+                order, replay = await ingest(db, org, "storefront", body, name, name, hold_ttl_seconds=86400)
+                if replay:
+                    continue
+                if state == "pending":
+                    await hold_demo_delivery(db, org, order, "OrderCreated", "reservation", name)
+                if state in ("confirmed", "shipped"):
+                    created = await order_event(db, order, "OrderCreated")
+                    await reservation.reserve(db, org, order, created[0], 1, {"channel": "storefront"}, name)
+                    await payment.verify_payment(db, org, order, 1, name)
+                if state == "confirmed":
+                    await hold_demo_delivery(db, org, order, "PaymentConfirmed", "fulfillment", name)
+                if state == "shipped":
+                    await shipping.create_shipments(db, org, order, 1, name)
+                    reference, = await (await db.execute("SELECT provider_ref FROM fulfillment.shipments WHERE order_id=%s",
+                                                         (order,))).fetchone()
+                    await shipping.apply_update(db, org, order, reference, "dispatched", name)
+            await seed_refund(db, org, "demo-refund-pending-review", wake_sweep=False)
+
+        for tenant, count in (("north", 334), ("south", 333), ("west", 333)):
+            org, sku, site = fixture(tenant), fixture(f"{tenant}-review-sku"), fixture(f"{tenant}-a")
+            async with db.transaction():
+                await db.execute("""INSERT INTO fulfillment.skus (organization_id,id,product_id,code)
+                    VALUES (%s,%s,%s,'DEMO-BULK') ON CONFLICT DO NOTHING""",
+                    (org, sku, fixture(f"{tenant}-product-0")))
+                await db.execute("""WITH opened AS (
+                    INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
+                    VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *
+                ) INSERT INTO fulfillment.stock_movements
+                    (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
+                    SELECT organization_id,warehouse_id,sku_id,on_hand,'Review cohort opening stock',on_hand,reserved
+                    FROM opened""", (org, site, sku, count))
+                for index in range(count):
+                    name = f"demo-bulk-{tenant}-{index+1:03d}"
+                    body = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                      lines=[{"sku_id": sku, "quantity": 1, "unit_price_minor": 100}])
+                    await ingest(db, org, "storefront" if index % 2 == 0 else "marketplace", body, name, name)
+
+
+
+def main(*, small=False):
     hasher = PasswordHasher()
     with psycopg.connect(os.environ["DATABASE_URL"]) as db:
         db.execute("SELECT pg_advisory_xact_lock(805002)")
@@ -171,9 +255,13 @@ def main():
         db.execute("INSERT INTO fulfillment.warehouse_assignments VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                    (fixture("north"), fixture("manager"), fixture("north-a")))
     asyncio.run(seed_channel_orders())
+    if not small:
+        asyncio.run(seed_review_orders())
     for name in ("north", "south", "north-a", "north-b", "south-a"):
         print(name, fixture(name))
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--small", action="store_true", help="Seed the small development and CI fixtures only")
+    main(small=parser.parse_args().small)

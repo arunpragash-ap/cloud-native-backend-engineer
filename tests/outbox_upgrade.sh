@@ -132,3 +132,4 @@ IF (SELECT count(*) FROM fulfillment.orders WHERE expiry_redrives=0) <> 1
 THEN RAISE EXCEPTION 'bad scheduled recovery counters'; END IF;
 END $$;
 SQL
+sql < db/020_demo_failure_sources.sql

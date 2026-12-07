@@ -2,9 +2,10 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
+from psycopg_pool import PoolTimeout
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 
@@ -53,6 +54,11 @@ app.add_middleware(CORSMiddleware, allow_origins=[
     allow_headers=["Authorization", "Content-Type", "X-API-Key", "Idempotency-Key", "X-Correlation-ID", "traceparent"],
     expose_headers=["X-Correlation-ID", "Idempotent-Replayed"])
 app.add_middleware(HttpSecurity)
+
+
+@app.exception_handler(PoolTimeout)
+async def database_busy(request: Request, exc: PoolTimeout):
+    return JSONResponse({"detail": "Database temporarily busy"}, status_code=503, headers={"Retry-After": "1"})
 
 
 @app.get("/metrics", include_in_schema=False)

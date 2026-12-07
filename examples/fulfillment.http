@@ -1,0 +1,72 @@
+# Run the demo seed first. Change sale for a new order, and keep it for the replay.
+@base = http://localhost:8000
+@north = c7e949ff-5e42-54e5-8f33-ac056410aa00
+@south = 293e454c-cd8f-5ef4-9e22-98cf01176ff1
+@warehouse = e3617ce6-d787-55e1-bb90-c60d24a26dc1
+@sku = 25a82864-a319-58af-b28c-a943ebedb1e6
+@key = local-demo-north-key
+@sale = demo-rest-001
+@failedJob = 60bbc480-8954-513d-b2b4-6e15378eedc1
+
+### API readiness and OpenAPI
+GET {{base}}/readyz
+
+###
+GET {{base}}/openapi.json
+
+### Organization administrator login
+# @name login
+POST {{base}}/auth/login
+Content-Type: application/json
+
+{"username":"admin","password":"local-interview-only"}
+
+### North inventory balance
+GET {{base}}/organizations/{{north}}/warehouses/{{warehouse}}/inventory/{{sku}}
+X-API-Key: {{key}}
+
+### Add stock once
+POST {{base}}/organizations/{{north}}/warehouses/{{warehouse}}/inventory/{{sku}}/adjustments
+Authorization: Bearer {{login.response.body.$.access_token}}
+Content-Type: application/json
+Idempotency-Key: review-stock-001
+
+{"delta":2,"reason":"Interview demo adjustment"}
+
+### A North key cannot read South
+GET {{base}}/organizations/{{south}}
+X-API-Key: {{key}}
+
+### Submit an order that waits for a shipping callback
+# @name createOrder
+POST {{base}}/organizations/{{north}}/orders?channel=storefront
+X-API-Key: {{key}}
+Content-Type: application/json
+Idempotency-Key: {{sale}}
+
+{"external_order_id":"{{sale}}","delivery_region":"central","currency":"USD","shipping_scenario":"timeout","lines":[{"sku_id":"{{sku}}","quantity":1,"unit_price_minor":1250}]}
+
+### Repeat the same request and check Idempotent-Replayed: true
+POST {{base}}/organizations/{{north}}/orders?channel=storefront
+X-API-Key: {{key}}
+Content-Type: application/json
+Idempotency-Key: {{sale}}
+
+{"external_order_id":"{{sale}}","delivery_region":"central","currency":"USD","shipping_scenario":"timeout","lines":[{"sku_id":"{{sku}}","quantity":1,"unit_price_minor":1250}]}
+
+### Poll for a shipment provider_ref, then sign the callback locally
+GET {{base}}/organizations/{{north}}/orders/{{createOrder.response.body.$.order_id}}
+X-API-Key: {{key}}
+
+# Replace PROVIDER_REF with the shipment's UUID. Use a fresh UUID for event_id
+# for each new callback. Run the curl command printed by the helper promptly.
+# docker compose exec -T api python -m app.webhooks sign shipping '{"event_id":"08304824-d641-4296-afaa-08afa8833f24","provider_ref":"PROVIDER_REF","status":"delivered"}' --base-url 'http://localhost:8000'
+# Running the same generated command twice shows duplicate:false then duplicate:true.
+
+### List North's failed jobs
+GET {{base}}/organizations/{{north}}/failed-jobs
+Authorization: Bearer {{login.response.body.$.access_token}}
+
+### Replay the seeded audit example
+POST {{base}}/organizations/{{north}}/failed-jobs/{{failedJob}}/replay
+Authorization: Bearer {{login.response.body.$.access_token}}

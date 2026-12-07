@@ -1,25 +1,23 @@
 # Multi-warehouse fulfillment platform
 
-## Run the foundation locally
+## Run locally
 
 The API uses host port 8000 by default. If it is occupied, run `export API_PORT=18080` in the same shell before starting Compose.
 
 ```sh
 cp .env.example .env
 docker compose up -d --build --wait api worker publisher scheduler
+docker compose run --rm --no-deps migrate python -m app.seed
 curl -fsS "http://127.0.0.1:${API_PORT:-8000}/readyz"
-docker compose run --rm --no-deps -v ./tests:/srv/tests:ro api python -m tests.smoke
-docker compose logs worker
-docker compose down
 ```
 
-The smoke check sends a correlated HTTP request through the API middleware in a test process. The live worker commits its receipt in PostgreSQL before acknowledging the RabbitMQ delivery. Match the printed correlation ID to the worker log. API docs are available at `/docs` on the selected host port. Each background service serves an internal health check on port 9100.
+Open `http://localhost:8000/docs` (or your selected port) for Swagger UI. The [sample requests](examples/fulfillment.http) cover login, inventory, ingestion, replay and signed webhooks. The [walkthrough commands](docs/recording-guide.md) reproduce both worker crashes and compensation. Each background service serves an internal health check on port 9100.
 
 The bootstrap script provisions separate migration and runtime roles when the database volume is first initialized. The migration job applies numbered SQL files in a transaction before application startup. The publisher forwards committed outbox rows. Schedulers claim due work from PostgreSQL. See the [architecture](docs/architecture.md).
 
 ## Demo authentication
 
-With Compose running, execute `docker compose run --rm --no-deps migrate python -m app.seed`. It installs local demo identities and prints the organization and warehouse UUIDs. Re-running preserves existing credentials and assignments. Reserve this seed command for local development and CI.
+The seed installs local identities and prints organization and warehouse IDs. It adds 1,000 orders across North, South and West plus named examples for each lifecycle state, expiry, pending refunds and replay. The publisher and workers process the bulk orders asynchronously. Re-running the seed preserves existing orders, credentials, assignments and stock adjustments. Add `--small` to create only the fast development fixtures.
 
 | Role | Demo credential | Access |
 |---|---|---|
@@ -32,7 +30,15 @@ With Compose running, execute `docker compose run --rm --no-deps migrate python 
 
 For human users, POST `{"username":"manager","password":"local-interview-only"}` to `/auth/login`. All demo human users share this local password. Send the returned token as `Authorization: Bearer <token>` for up to 15 minutes. Use `GET /auth/me` to inspect the authenticated identity. Each request resolves the current role and organization from PostgreSQL. Human passwords use Argon2id and the API stores a SHA-256 digest of each client key.
 
-Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{org_id}/warehouses/{warehouse_id}`. Authorized human users may PATCH the warehouse with `{"status":"offline"}` or `{"status":"active"}`. Swagger UI documents both authentication schemes. Order lifecycle transitions will be wired to authorization when their endpoints are introduced.
+Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{org_id}/warehouses/{warehouse_id}`. Authorized human users may PATCH the warehouse with `{"status":"offline"}` or `{"status":"active"}`. Swagger UI documents both authentication schemes. Order transitions enforce both the lifecycle state and the actor’s permissions.
+
+## Decisions
+
+- Reserve inventory before payment. Unpaid holds can expire safely, while a late capture triggers a refund. The original capture stays linked when a paid order needs another warehouse.
+- Use PostgreSQL transactions for balance, ledger, receipt and outbox writes. RabbitMQ delivers at least once. Consumers check durable state and receipt IDs before applying effects.
+- Keep events small and versioned. Store channel prices in minor units on ingestion so allocations and refunds use the original amounts.
+- Use Swagger UI as the review interface. A separate frontend was skipped to focus the submission on distributed processing and failure recovery.
+- Use simulated providers and a local Compose stack for the reproducible demo. The AWS design is documented separately.
 
 ## Authentication decisions
 
@@ -44,7 +50,7 @@ Use the printed IDs with `GET /organizations/{org_id}` and `GET /organizations/{
 
 ## Warehouse inventory
 
-The demo seed creates 3 organizations, 10 warehouses and 100 products with SKUs. Each warehouse has its own location, service regions, priority and stock balances. Re-running the seed preserves adjustments and records opening stock once.
+The demo seed creates 3 organizations, 10 warehouses and 100 products with SKUs. The named pending and payment-confirmed orders hold an intentionally interrupted delivery that a reviewer can replay. The refund-pending example waits for replay or a later reconciliation sweep. Each warehouse has its own location, service regions, priority and stock balances. Re-running the seed preserves adjustments and records opening stock once.
 
 Use `GET /organizations/{org_id}/skus` to find a SKU ID. Read its balance at `/organizations/{org_id}/warehouses/{warehouse_id}/inventory/{sku_id}`. POST `{"delta":-2,"reason":"Cycle count"}` to the balance URL plus `/adjustments`. The response includes a movement ID and the committed balance. Read the audit history at `/movements`. Organization admins and super admins can add warehouses and create products with one or more SKU codes. Warehouse managers can adjust their assigned stock. API clients have read access.
 
@@ -54,7 +60,7 @@ Supply an `Idempotency-Key` header (1–128 characters) when retrying a stock ad
 
 List recorded stock using `GET /organizations/{org_id}/warehouses/{warehouse_id}/inventory?limit=50`. Pass the last returned `sku_id` as `after` for the next page. New adjustment movements include the original request correlation ID and resulting balances. Older movements retain their historical deltas and may have null audit fields.
 
-**Decisions.** Application transactions own balance and ledger writes. Direct SQL using runtime credentials can bypass that convention. Task 12 will detect discrepancies by reconciling ledger deltas to balances. Task 04 will record the simulated sales channel's unit price and currency at ingestion so later allocation and refunds use the original order amounts.
+**Decisions.** Application transactions own balance and ledger writes. Direct SQL using runtime credentials can bypass that convention. Reconciliation compares ledger deltas with balances. Ingestion records the sales channel’s unit price and currency for allocation and refunds.
 
 ## Order ingestion
 
@@ -162,7 +168,7 @@ Prometheus is bound to `127.0.0.1:9090` by default. It discovers API, worker, pu
 | Pending and oldest unpublished outbox row | `max(fulfillment_outbox_pending)`, `max(fulfillment_outbox_oldest_pending_seconds)` |
 | Scheduler claim lag p95 | `histogram_quantile(0.95, sum by (le, exported_job) (rate(fulfillment_scheduler_claim_lag_seconds_bucket[5m])))` |
 
-The pending outbox gauge includes leased rows and excludes parked rows. Use `max` across replicas because they sample the same PostgreSQL data. Prometheus Alerts covers parked and blocked outbox rows, refunds needing attention, exhausted scheduled redrives, and the count and age of stored dead letters. The two archive alerts describe retained history, so replay does not clear them. Find the event ID in the publisher's `outbox_publish_parked` log, repair the cause such as a missing RabbitMQ binding, and call `POST /outbox/{event_id}/republish` with a super-admin token. Subsequent versions resume after the broker confirms publication of the predecessor.
+The pending outbox gauge includes leased rows and excludes parked rows. Use `max` across replicas because they sample the same PostgreSQL data. Prometheus Alerts covers parked and blocked outbox rows, refunds needing attention, exhausted scheduled redrives, and the count and age of stored dead letters. The dead-letter alert tracks live failures from the past hour and excludes seeded examples. The archive count and oldest age remain available as metrics. Find the event ID in the publisher's `outbox_publish_parked` log, repair the cause such as a missing RabbitMQ binding, and call `POST /outbox/{event_id}/republish` with a super-admin token. Subsequent versions resume after the broker confirms publication of the predecessor.
 
 Compose injects `REDIS_PASSWORD` into the API and Redis and uses `requirepass`. The value in `.env.example` is for the local demo. Login limits are shared through Redis across API replicas. The API rejects bodies larger than `MAX_REQUEST_BYTES` (64 KiB by default), including chunked webhooks, before signature or JSON validation. Configure browser access with the comma-separated `CORS_ALLOWED_ORIGINS` allowlist. Swagger uses the API's origin.
 
@@ -175,7 +181,7 @@ Run nginx, two API replicas and two workers on a disposable Compose project. Ngi
 export COMPOSE_FILE=compose.yaml:compose.replicas.yaml:tests/compose.ci.yaml
 export COMPOSE_PROJECT_NAME=fulfillment-load API_PORT=18080
 docker compose up -d --build --wait --scale api=2 --scale worker=2 api worker publisher scheduler nginx
-docker compose run --rm --no-deps migrate python -m app.seed
+docker compose run --rm --no-deps migrate python -m app.seed --small
 docker compose run --rm --no-deps migrate python -m tests.load_test normal --orders 1000 --concurrency 24
 docker compose run --rm --no-deps migrate python -m tests.load_test scarce --orders 300 --concurrency 24 --stock 50
 docker compose down -v
@@ -208,4 +214,4 @@ The two workloads ran consecutively on December 7, 2026 in a Colima Linux ARM64 
 
 All requests returned 201. The scarce orders that could not reserve stock later ended in `failed/insufficient_stock`. Each order had one reservation receipt. Both runs drained with zero reserved stock, and ledger totals matched inventory. The normal and scarce SKUs recorded 2,001 and 101 movements respectively, including opening stock.
 
-The measured delay concentrated in the single publisher's outbox backlog. The 1,000-order burst submitted work substantially faster than the full pipeline drained it. Adding publisher replicas is the first scaling change supported by these measurements. Broker-to-worker lag is approximate because a worker can receive a message before the publisher records broker confirmation in PostgreSQL. The query timings are 20 samples on retained data after drain and exclude active backlog and lock contention. The workload uses one SKU at one warehouse, immediate fake payment and shipment operations, one database and one broker on a shared VM. It does not establish sustained throughput or multi-AZ capacity.
+The measured delay concentrated in the single publisher's outbox backlog. The 1,000-order burst submitted work substantially faster than the full pipeline drained it. A second publisher is expected to reduce publication wait. These runs measured one publisher. Broker-to-worker lag is approximate because a worker can receive a message before the publisher records broker confirmation in PostgreSQL. The query timings are 20 samples on retained data after drain and exclude active backlog and lock contention. The workload uses one SKU at one warehouse, immediate fake payment and shipment operations, one database and one broker on a shared VM. It does not establish sustained throughput or multi-AZ capacity.

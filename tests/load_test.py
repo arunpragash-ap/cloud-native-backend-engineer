@@ -124,6 +124,7 @@ async def benchmark(args):
         result["queries_p95_ms"] = await metrics_cost(db)
         print(json.dumps(result, indent=2), flush=True)
         expected = min(accepted, opening)
+        assert responses["502"] == 0, f"nginx returned {responses['502']} HTTP 502 responses"
         assert accepted == args.orders and found == len(rows) == accepted and delivered == expected
         assert rejected == accepted-delivered and (stock, reserved, ledger_stock, ledger_reserved) == (
             opening-delivered, 0, opening-delivered, 0)

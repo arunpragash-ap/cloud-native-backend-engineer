@@ -1,0 +1,10 @@
+services:
+  worker:
+    command: ["python", "-m", "tests.demo_worker"]
+    environment:
+      DEMO_CRASH_PHASE: "${DEMO_CRASH_PHASE:-}"
+    volumes:
+      - ./tests:/srv/tests:ro
+  api:
+    volumes:
+      - ./tests:/srv/tests:ro

@@ -25,6 +25,7 @@ PARKED_AGE = Gauge("fulfillment_outbox_oldest_parked_seconds", "Time since the o
 BLOCKED = Gauge("fulfillment_outbox_blocked_events", "Later events waiting on parked predecessors")
 REFUNDS_ATTENTION = Gauge("fulfillment_refunds_needing_attention", "Refunds held for operator attention")
 FAILED_JOBS = Gauge("fulfillment_failed_jobs_stored", "Stored dead letters, including replay history")
+RECENT_FAILURES = Gauge("fulfillment_failed_jobs_recent", "Live dead letters received in the past hour")
 OLDEST_FAILURE = Gauge("fulfillment_failed_jobs_oldest_seconds", "Age of the oldest stored dead letter")
 SCHEDULED_EXHAUSTED = Gauge("fulfillment_scheduled_redrives_exhausted", "Stuck scheduled jobs at their automatic redrive limit")
 CLAIM_LAG = Histogram("fulfillment_scheduler_claim_lag_seconds", "Lag from due time at successful claim", ("job",),
@@ -80,18 +81,19 @@ async def sample_outbox(pool):
             FROM fulfillment.outbox o WHERE published_at IS NULL""")).fetchone()
         operators = await (await db.execute("""SELECT
             (SELECT count(*) FROM fulfillment.refund_operations WHERE status='needs_attention'),
-            f.stored,f.oldest,
+            f.stored,f.oldest,f.recent,
             (SELECT count(*) FROM fulfillment.orders WHERE status='inventory_reserved' AND expiry_redrives=6)
             + (SELECT count(*) FROM fulfillment.payments
                 WHERE status IN ('pending','unavailable') AND completion_redrives=6)
             + (SELECT count(*) FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
                 WHERE s.poll_redrives=6 AND s.status IN ('created','dispatched')
                     AND o.status IN ('processing','shipped') AND o.allocation_attempt=s.attempt_version)
-            FROM (SELECT count(*) AS stored,coalesce(extract(epoch FROM clock_timestamp()-min(failed_at)),0) AS oldest
+            FROM (SELECT count(*) AS stored,coalesce(extract(epoch FROM clock_timestamp()-min(failed_at)),0) AS oldest,
+                    count(*) FILTER (WHERE NOT is_demo_fixture AND failed_at>=now()-interval '1 hour') AS recent
                   FROM fulfillment.failed_jobs) f""")).fetchone()
     for metric, value in zip((PENDING, PENDING_AGE, PARKED, PARKED_AGE, BLOCKED), row, strict=True):
         metric.set(value)
-    for metric, value in zip((REFUNDS_ATTENTION, FAILED_JOBS, OLDEST_FAILURE, SCHEDULED_EXHAUSTED), operators, strict=True):
+    for metric, value in zip((REFUNDS_ATTENTION, FAILED_JOBS, OLDEST_FAILURE, RECENT_FAILURES, SCHEDULED_EXHAUSTED), operators, strict=True):
         metric.set(value)
 
 

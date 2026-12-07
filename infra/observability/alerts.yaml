@@ -19,18 +19,12 @@ groups:
           severity: warning
         annotations:
           summary: A refund is held pending operator repair.
-      - alert: FulfillmentDeadLettersStored
-        expr: max(fulfillment_failed_jobs_stored{job="publisher"}) > 0
+      - alert: FulfillmentRecentDeadLetters
+        expr: max(fulfillment_failed_jobs_recent{job="publisher"}) > 0
         labels:
-          severity: info
+          severity: warning
         annotations:
-          summary: The failed job archive contains dead letters.
-      - alert: FulfillmentOldDeadLetter
-        expr: max(fulfillment_failed_jobs_oldest_seconds{job="publisher"}) >= 604800
-        labels:
-          severity: info
-        annotations:
-          summary: The oldest stored dead letter is at least seven days old.
+          summary: Workers stored a live dead letter in the past hour.
       - alert: FulfillmentScheduledRedrivesExhausted
         expr: max(fulfillment_scheduled_redrives_exhausted{job="publisher"}) > 0
         labels:
