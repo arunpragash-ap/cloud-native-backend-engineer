@@ -89,7 +89,8 @@ async def publish_one(pool, channel, *, after_confirm=None):
     async with pool.connection() as db, db.cursor(row_factory=dict_row) as cur:
         await cur.execute("""WITH candidate AS (
             SELECT event_id FROM fulfillment.outbox WHERE published_at IS NULL
-            AND (lease_until IS NULL OR lease_until<=now()) ORDER BY created_at,event_id
+            AND (lease_until IS NULL OR lease_until<=now())
+            ORDER BY created_at,order_version NULLS LAST,event_id
             LIMIT 1 FOR UPDATE SKIP LOCKED)
             UPDATE fulfillment.outbox o SET lease_token=%s,lease_until=now()+interval '10 seconds'
             FROM candidate c WHERE o.event_id=c.event_id RETURNING o.*""", (token,))
