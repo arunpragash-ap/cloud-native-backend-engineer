@@ -63,12 +63,12 @@ async def seed_channel_orders():
             await shipping.apply_update(db, org, order, failed[0], "failed", name)
 
         # A deterministic operator-replay sample referencing a real order event.
-        source = await (await db.execute("""SELECT event_id,payload FROM fulfillment.outbox
+        source = await (await db.execute("""SELECT event_id,schema_version,payload FROM fulfillment.outbox
             WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
         if not source:
             return
-        event_id, payload = source
-        body = json.dumps(dict(kind="event", event_type="OrderCreated", schema_version=1,
+        event_id, schema_version, payload = source
+        body = json.dumps(dict(kind="event", event_type="OrderCreated", schema_version=schema_version,
                                organization_id=str(org), order_id=str(order), order_version=1,
                                business_key=None, payload=payload)).encode()
         await db.execute("""INSERT INTO fulfillment.failed_jobs

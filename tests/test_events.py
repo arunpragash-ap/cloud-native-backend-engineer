@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from uuid import uuid4
@@ -48,3 +49,13 @@ class EventContracts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(canonical(dict(event_type="OrderCreated", schema_version=schema,
                                             payload=payload, order_id=order)),
                              {"channel":channel,"order_id":str(order)})
+
+    async def test_seeded_failure_preserves_original_event_contract(self):
+        async with await psycopg.AsyncConnection.connect(os.environ["DATABASE_URL"]) as db:
+            body, schema, payload = await (await db.execute("""SELECT f.body,e.schema_version,e.payload
+                FROM fulfillment.failed_jobs f JOIN fulfillment.outbox e ON e.event_id=f.message_id
+                WHERE f.id=%s""",(fixture("demo-failed-audit"),))).fetchone()
+        envelope = json.loads(body)
+        self.assertEqual(envelope["schema_version"], schema)
+        self.assertEqual(envelope["payload"], payload)
+        self.assertEqual(canonical(envelope)["channel"], "storefront")
