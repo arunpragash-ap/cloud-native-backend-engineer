@@ -39,7 +39,8 @@ services:
       RABBITMQ_DEFAULT_PASS: ${BROKER_PASSWORD:-local_broker}
     volumes: ["mqdata:/var/lib/rabbitmq"]
     healthcheck:
-      test: ["CMD", "su-exec", "rabbitmq", "rabbitmq-diagnostics", "-q", "ping"]
+      # Let the broker create the cookie before the CLI uses it.
+      test: ["CMD-SHELL", "test -s /var/lib/rabbitmq/.erlang.cookie && exec su-exec rabbitmq rabbitmq-diagnostics -q ping"]
       interval: 5s
       timeout: 5s
       retries: 30
