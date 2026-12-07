@@ -39,7 +39,7 @@ async def execute(pool, org, order, reference, correlation, after_provider=None)
         stored, = await (await db.execute("""SELECT amount_minor FROM fulfillment.payment_refunds
             WHERE provider_ref=%s""", (reference,))).fetchone()
         if stored != amount:
-            raise ValueError("Refund provider amount mismatch")
+            raise events.PermanentDeliveryError("refund_amount_mismatch")
     if after_provider:
         await after_provider()
     async with pool.connection() as db:
@@ -55,14 +55,16 @@ async def execute(pool, org, order, reference, correlation, after_provider=None)
 
 async def delivery(pool, channel, message):
     async def handle():
-        event = json.loads(message.body)
-        if (event["kind"], event["event_type"]) == ("event", "OrderCancelled"):
-            # Cancellation effects were committed atomically with this event.
-            return
-        if (event["kind"], event["event_type"]) != ("command", "RefundPayment"):
-            raise ValueError("Unexpected compensation message")
-        correlation = message.headers["x-correlation-id"]
-        await execute(pool, UUID(event["organization_id"]), UUID(event["order_id"]),
-                      UUID(event["payload"]["provider_ref"]), correlation)
+        with events.message_input():
+            event = json.loads(message.body)
+            routing = event["kind"], event["event_type"]
+            if routing == ("event", "OrderCancelled"):
+                # Cancellation effects were committed atomically with this event.
+                return
+            if routing != ("command", "RefundPayment"):
+                raise ValueError("Unexpected compensation message")
+            org, order = UUID(event["organization_id"]), UUID(event["order_id"])
+            reference = UUID(event["payload"]["provider_ref"])
+        await execute(pool, org, order, reference, message.headers["x-correlation-id"])
 
     await events.delivery_attempt(channel, message, QUEUE, "invalid_compensation", handle)

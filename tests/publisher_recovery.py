@@ -173,17 +173,21 @@ async def verify():
         await routed.ack()
         # A poisoned order event parks and keeps its later versions gated.
         async with db.connection() as conn:
-            await events.append_event(conn, fixture("north"), order, "ShipmentCreated", {}, "park-test")
-            await events.append_event(conn, fixture("north"), order, "ShipmentCreated", {}, "park-test")
+            await events.append_event(conn, fixture("north"), order, "ShipmentDispatched", {}, "park-test")
+            await events.append_event(conn, fixture("north"), order, "ShipmentDispatched", {}, "park-test")
             first_id, second_id = [r[0] for r in await (await conn.execute("""SELECT event_id FROM fulfillment.outbox
                 WHERE order_id=%s AND order_version IN (5,6) ORDER BY order_version""", (order,))).fetchall()]
             # Use an unbound topic key. An exchange with its normal audit wildcard would accept it.
         # Only intercept the targeted event; keep real database leasing and broker confirms.
         empty_topic = await channel.declare_exchange(events.EXCHANGE + ".park", aio_pika.ExchangeType.TOPIC)
 
+        transport_down = True
+
         class ParkExchange:
             async def publish(self, message, **kwargs):
                 if message.message_id == str(first_id):
+                    if transport_down:
+                        raise TimeoutError("simulated connection timeout")
                     await empty_topic.publish(message, **kwargs)
                 else:
                     await exchange.publish(message, **kwargs)
@@ -193,6 +197,19 @@ async def verify():
 
             async def get_exchange(self, *args, **kwargs):
                 return ParkExchange()
+
+        async with asyncio.timeout(8):
+            while True:
+                try:
+                    if not await events.publish_one(db, ParkChannel()):
+                        await asyncio.sleep(.1)
+                except events.BrokerPublishUnavailable:
+                    break
+        async with db.connection() as conn:
+            state = await (await conn.execute("""SELECT publish_attempts,publish_failed_at,lease_token
+                FROM fulfillment.outbox WHERE event_id=%s""", (first_id,))).fetchone()
+            assert state == (0, None, None), state
+        transport_down = False
 
         for attempt in range(1, events.MAX_PUBLISH_FAILURES + 1):
             async with asyncio.timeout(8):
@@ -214,6 +231,28 @@ async def verify():
             rows = await (await conn.execute("""SELECT published_at,publish_attempts,lease_token FROM fulfillment.outbox
                 WHERE event_id IN (%s,%s) ORDER BY order_version""", (first_id, second_id))).fetchall()
         assert rows == [(None, events.MAX_PUBLISH_FAILURES, None), (None, 0, None)], rows
+        async with httpx.AsyncClient(base_url="http://api:8000") as api:
+            path = f"/outbox/{first_id}/republish"
+            async def authorize(username):
+                response = await api.post("/auth/login", json={
+                    "username": username, "password": "local-interview-only"})
+                response.raise_for_status()
+                return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+            admin = await authorize("admin")
+            assert (await api.post(path, headers=admin)).status_code == 403
+            super_admin = await authorize("super")
+            assert (await api.post(path, headers=super_admin)).status_code == 202
+            assert (await api.post(path, headers=super_admin)).status_code == 409
+        while await events.publish_one(db, channel):
+            pass
+        async with db.connection() as conn:
+            rows = await (await conn.execute("""SELECT published_at,publish_attempts FROM fulfillment.outbox
+                WHERE event_id IN (%s,%s) ORDER BY order_version""", (first_id, second_id))).fetchall()
+            audit = await (await conn.execute("""SELECT actor_id,previous_attempts,previous_failure
+                FROM fulfillment.outbox_republishes WHERE event_id=%s""", (first_id,))).fetchall()
+        assert len(rows) == 2 and all(stamp and attempts == 0 for stamp, attempts in rows), rows
+        assert audit == [(fixture("super"), events.MAX_PUBLISH_FAILURES, "PublishError")], audit
         await empty_topic.delete()
     finally:
         await broker.close()

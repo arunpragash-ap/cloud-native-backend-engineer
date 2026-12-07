@@ -89,3 +89,19 @@ IF (SELECT count(*) FROM fulfillment.refund_operations WHERE status='refunded' A
 THEN RAISE EXCEPTION 'bad legacy refund backfill'; END IF;
 END $$;
 SQL
+sql < db/015_failed_jobs.sql
+sql <<'SQL'
+UPDATE fulfillment.outbox SET publish_attempts=4,publish_failed_at=now(),
+    publish_failure=CASE WHEN event_type='PaymentRefunded' THEN 'AMQPConnectionError' ELSE 'PublishError' END
+WHERE published_at IS NULL;
+SQL
+sql < db/016_outbox_republish.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.outbox WHERE event_type='PaymentRefunded'
+       AND publish_attempts=0 AND publish_failed_at IS NULL AND published_at IS NULL) <> 1
+   OR (SELECT count(*) FROM fulfillment.outbox WHERE event_type='SettleLegacyShipmentFailure'
+       AND publish_attempts=4 AND publish_failed_at IS NOT NULL) <> 1
+THEN RAISE EXCEPTION 'bad outbox failure recovery backfill'; END IF;
+END $$;
+SQL

@@ -139,31 +139,33 @@ async def schedule_due(pool):
 
 async def delivery(pool, channel, message):
     async def handle():
-        correlation = message.headers.get("x-correlation-id")
-        envelope = json.loads(message.body)
-        org = UUID(envelope["organization_id"])
-        order = UUID(envelope["order_id"])
-        kind, event_type = envelope["kind"], envelope["event_type"]
-        if not isinstance(correlation, str) or not correlation:
-            raise ValueError("Missing correlation ID")
-        async with pool.connection() as db:
-            if (kind, event_type) == ("event", "InventoryReserved"):
+        correlation = message.headers["x-correlation-id"]
+        with events.message_input():
+            envelope = json.loads(message.body)
+            org = UUID(envelope["organization_id"])
+            order = UUID(envelope["order_id"])
+            routing = envelope["kind"], envelope["event_type"]
+            if routing == ("event", "InventoryReserved"):
                 payload = events.canonical(envelope)
                 # Version one predates reallocation and always refers to the initial hold.
                 attempt = 1 if envelope["schema_version"] == 1 else int(payload["attempt_version"])
+            elif routing == ("command", "ExpireReservation"):
+                attempt = int(envelope["payload"]["attempt_version"])
+            elif routing == ("command", "CompletePayment"):
+                reference = UUID(envelope["payload"]["provider_ref"])
+            else:
+                raise ValueError("Invalid payment delivery")
+        async with pool.connection() as db:
+            if routing == ("event", "InventoryReserved"):
                 await verify_payment(db, org, order, attempt, correlation,
                                      events.attempt_count(message.headers, "x-retries"))
-            elif (kind, event_type) == ("command", "ExpireReservation"):
-                attempt = int(envelope["payload"]["attempt_version"])
+            elif routing == ("command", "ExpireReservation"):
                 await expire(db, org, order, attempt, correlation)
-            elif (kind, event_type) == ("command", "CompletePayment"):
-                reference = UUID(envelope["payload"]["provider_ref"])
+            else:
                 due = await (await db.execute("""SELECT 1 FROM fulfillment.payments
                     WHERE provider_ref=%s AND organization_id=%s AND order_id=%s
                     AND ready_at<=clock_timestamp()""", (reference, org, order))).fetchone()
                 if due:
                     await apply_result(db, org, order, reference, True, correlation)
-            else:
-                raise ValueError("Invalid payment delivery")
 
     await events.delivery_attempt(channel, message, QUEUE, "invalid_payment_message", handle)

@@ -88,7 +88,7 @@ async def verify():
         await dead_letter(event_id, audit[2])
         marker = uuid4()
         await dead_letter(marker, b"{}")
-        await poll(db, "SELECT 1 FROM fulfillment.failed_jobs WHERE message_id=%s", (marker,))
+        [(unscoped_id,)] = await poll(db, "SELECT id FROM fulfillment.failed_jobs WHERE message_id=%s", (marker,))
         audit_rows = await (await db.execute("""SELECT id FROM fulfillment.failed_jobs
             WHERE consumer=%s AND message_id=%s""", (audit[0], event_id))).fetchall()
         assert audit_rows == [(audit[1],)], audit_rows
@@ -96,6 +96,12 @@ async def verify():
         path = f"/organizations/{NORTH}/failed-jobs"
         admin = await auth("admin")
         south = await auth("south-admin")
+        super_admin = await auth("super")
+        assert (await api.get("/failed-jobs", headers=admin)).status_code == 403
+        all_jobs = await api.get("/failed-jobs", headers=super_admin)
+        all_jobs.raise_for_status()
+        assert any(row["id"] == str(unscoped_id) and row["organization_id"] is None for row in all_jobs.json())
+        assert (await api.post(f"{path}/{unscoped_id}/replay", headers=super_admin)).status_code == 404
         for headers, expected in ((key, 403), (south, 404)):
             response = await api.post(f"{path}/{audit[1]}/replay", headers=headers)
             assert response.status_code == expected, response.text

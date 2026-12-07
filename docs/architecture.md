@@ -66,7 +66,7 @@ Retry, deferral and replay deliveries target one consumer queue through the Rabb
 
 Worker failures have three delayed retries after the initial attempt. The DLQ consumer delays persistence retries during database outages and keeps the envelope until the database commits it. An operator replay keeps the original message ID and grants a fresh retry budget. If a replay also exhausts its budget, it creates a new failed-job record and retains the first attempt's audit history.
 
-Publisher failures stay in the outbox. After four failed attempts the row is parked and the publisher emits an error with its event ID. A parked event gates subsequent versions of its order. Other orders and commands can continue.
+Publisher transport failures release the lease and pause publication until RabbitMQ and the channel are available. Four message-specific failures park the row and emit an error with its event ID. A super admin can request audited republication after repair. A parked event gates subsequent versions of its order. Other orders and commands can continue.
 
 ## Reservation and redelivery
 

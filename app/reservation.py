@@ -44,7 +44,7 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
     order = await (await db.execute("""SELECT status,version,delivery_region,total_minor,hold_ttl_seconds,allocation_attempt FROM fulfillment.orders
         WHERE organization_id=%s AND id=%s FOR UPDATE""", (org_id, order_id))).fetchone()
     if order is None or not isinstance(version, int) or version < 1 or (event_type == "OrderCreated" and version != 1):
-        raise ValueError("OrderCreated does not identify an existing order at its expected version")
+        raise events.InvalidMessageError("OrderCreated does not identify an existing order at its expected version")
     if order[0] != "pending" or order[1] != version:
         return False
     if event_type != "OrderCreated" and await (await db.execute("""SELECT 1 FROM fulfillment.reservations
@@ -86,23 +86,22 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
 
 async def delivery(pool, channel, message, *, before_transition=None, after_commit=None, after_leg=None):
     async def handle():
-        correlation = message.headers.get("x-correlation-id")
-        event = json.loads(message.body)
-        kind, event_type = event["kind"], event["event_type"]
-        if not isinstance(correlation, str) or not correlation:
-            raise ValueError("Missing reservation correlation ID")
-        if (kind, event_type) == ("event", "OrderCreated"):
-            payload, version = events.canonical(event), event["order_version"]
-        elif (kind, event_type) == ("command", "AllocateOrder"):
-            payload = event["payload"]
-            version = payload["expected_order_version"]
-        else:
-            raise ValueError("Invalid reservation delivery")
+        correlation = message.headers["x-correlation-id"]
+        with events.message_input():
+            event = json.loads(message.body)
+            org, order = UUID(event["organization_id"]), UUID(event["order_id"])
+            kind, event_type = event["kind"], event["event_type"]
+            if (kind, event_type) == ("event", "OrderCreated"):
+                payload, version = events.canonical(event), event["order_version"]
+            elif (kind, event_type) == ("command", "AllocateOrder"):
+                payload = event["payload"]
+                version = payload["expected_order_version"]
+            else:
+                raise ValueError("Invalid reservation delivery")
         try:
             async with pool.connection() as db:
                 await db.execute("SET LOCAL lock_timeout='2s'")
-                applied = await reserve(db, UUID(event["organization_id"]), UUID(event["order_id"]),
-                                        UUID(message.message_id), version, payload, correlation,
+                applied = await reserve(db, org, order, UUID(message.message_id), version, payload, correlation,
                                         before_transition, after_leg, event_type)
         except AllocationMismatch as exc:
             raise events.PermanentDeliveryError("allocation_mismatch") from exc

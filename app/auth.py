@@ -111,6 +111,7 @@ async def authenticate(request: Request, token: HTTPAuthorizationCredentials = D
 
 
 class Action(StrEnum):
+    JOB_OPERATE = "job.operate"
     JOB_REPLAY = "job.replay"
     INVENTORY_READ = "inventory.read"
     INVENTORY_ADJUST = "inventory.adjust"
@@ -129,7 +130,7 @@ class Action(StrEnum):
 READ = frozenset((Action.SELF_READ, Action.ORGANIZATION_READ, Action.WAREHOUSE_READ, Action.INVENTORY_READ))
 WAREHOUSE_OPERATIONS = READ | {Action.WAREHOUSE_STATUS, Action.INVENTORY_ADJUST, Action.SHIPMENT_DISPATCH}
 PERMISSIONS = {
-    "super_admin": WAREHOUSE_OPERATIONS | {Action.JOB_REPLAY, Action.ORDER_CANCEL, Action.CATALOG_MANAGE, Action.ALLOCATION_MANAGE, Action.ORDER_SUBMIT, Action.ORDER_READ},
+    "super_admin": WAREHOUSE_OPERATIONS | {Action.JOB_OPERATE, Action.JOB_REPLAY, Action.ORDER_CANCEL, Action.CATALOG_MANAGE, Action.ALLOCATION_MANAGE, Action.ORDER_SUBMIT, Action.ORDER_READ},
     "organization_admin": WAREHOUSE_OPERATIONS | {Action.JOB_REPLAY, Action.ORDER_CANCEL, Action.CATALOG_MANAGE, Action.ALLOCATION_MANAGE, Action.ORDER_SUBMIT, Action.ORDER_READ},
     "warehouse_manager": WAREHOUSE_OPERATIONS,
     "api_client": READ | {Action.ORDER_SUBMIT, Action.ORDER_READ},

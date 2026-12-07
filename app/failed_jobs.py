@@ -13,8 +13,8 @@ from app import events
 from app.auth import Action, Principal, require, tenant
 from app.common import QUEUE, correlation_id, log
 
-router = APIRouter(prefix="/organizations/{org_id}/failed-jobs")
-REPLAY_REASONS = {"retry_exhausted", "prerequisite_missing", "allocation_mismatch"}
+router = APIRouter()
+REPLAY_REASONS = {"retry_exhausted", "prerequisite_missing", "allocation_mismatch", "refund_amount_mismatch"}
 REPLAY_WINDOW_DAYS = 7
 SAFE_HEADERS = ("x-correlation-id", "traceparent", "x-replay-id")
 
@@ -84,17 +84,28 @@ async def delivery(pool, channel, message):
     await message.ack()
 
 
-@router.get("")
+@router.get("/organizations/{org_id}/failed-jobs")
 async def list_jobs(org_id: UUID, request: Request, actor: Principal = Depends(require(Action.JOB_REPLAY))):
     tenant(actor, org_id)
+    return await fetch_jobs(request, org_id)
+
+
+@router.get("/failed-jobs")
+async def list_all_jobs(request: Request, actor: Principal = Depends(require(Action.JOB_OPERATE))):
+    return await fetch_jobs(request, None)
+
+
+async def fetch_jobs(request, org_id):
     async with request.app.state.db.connection() as db, db.cursor(row_factory=dict_row) as cur:
-        await cur.execute("""SELECT f.id,f.consumer,f.message_id,f.reason,f.retries,f.failed_at,r.requested_at
+        await cur.execute("""SELECT f.id,f.organization_id,f.consumer,f.message_id,f.reason,f.retries,
+            f.failed_at,r.requested_at
             FROM fulfillment.failed_jobs f LEFT JOIN fulfillment.job_replays r ON r.failed_job_id=f.id
-            WHERE f.organization_id=%s ORDER BY f.failed_at DESC,f.id LIMIT 100""", (org_id,))
+            WHERE (%s::uuid IS NULL OR f.organization_id=%s) ORDER BY f.failed_at DESC,f.id LIMIT 100""",
+            (org_id, org_id))
         return await cur.fetchall()
 
 
-@router.post("/{job_id}/replay", status_code=202)
+@router.post("/organizations/{org_id}/failed-jobs/{job_id}/replay", status_code=202)
 async def replay(org_id: UUID, job_id: UUID, request: Request, actor: Principal = Depends(require(Action.JOB_REPLAY))):
     tenant(actor, org_id)
     correlation = correlation_id.get()
@@ -116,3 +127,22 @@ async def replay(org_id: UUID, job_id: UUID, request: Request, actor: Principal 
                                  {"message_id": str(message_id), "headers": headers,
                                   "body": base64.b64encode(body).decode("ascii")}, correlation)
     return {"job_id": job_id, "status": "enqueued"}
+
+
+@router.post("/outbox/{event_id}/republish", status_code=202)
+async def republish(event_id: UUID, request: Request, actor: Principal = Depends(require(Action.JOB_OPERATE))):
+    async with request.app.state.db.connection() as db:
+        row = await (await db.execute("""SELECT published_at,publish_failed_at,publish_attempts,publish_failure
+            FROM fulfillment.outbox WHERE event_id=%s FOR UPDATE""", (event_id,))).fetchone()
+        if row is None:
+            raise HTTPException(404, "Outbox event unavailable")
+        published, parked, attempts, reason = row
+        if published or not parked:
+            raise HTTPException(409, "Outbox event is not parked")
+        await db.execute("""INSERT INTO fulfillment.outbox_republishes
+            (event_id,actor_id,correlation_id,previous_attempts,previous_failure) VALUES (%s,%s,%s,%s,%s)""",
+            (event_id, actor.id, correlation_id.get(), attempts, reason))
+        await db.execute("""UPDATE fulfillment.outbox
+            SET publish_attempts=0,publish_failed_at=NULL,publish_failure=NULL,lease_token=NULL,lease_until=NULL
+            WHERE event_id=%s""", (event_id,))
+    return {"event_id": event_id, "status": "enqueued"}

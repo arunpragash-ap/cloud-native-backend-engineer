@@ -89,7 +89,9 @@ Workers try each delivery once, then retry after 1, 4 and 16 seconds. The handle
 
 Organization and super admins can list failures with `GET /organizations/{org_id}/failed-jobs` and enqueue a replay with `POST /organizations/{org_id}/failed-jobs/{job_id}/replay`. Eligible failures can be replayed for seven days. Repair the cause before replaying. A replay preserves the original message ID, resets the retry budget and goes directly to the original queue. Repeating the same replay request returns 202 for the existing request. The audit row and replay command commit together. The North demo includes a failure record for an already-processed audit event, so replaying it demonstrates deduplication.
 
-The publisher parks a row in PostgreSQL after four unsuccessful publish attempts and logs `outbox_publish_parked`. A parked order event holds back later versions of that order until the failure is repaired. Commands and other orders can still publish.
+The publisher waits for RabbitMQ and its channels to recover during an outage. Transport failures release the lease without consuming the row’s attempt budget. Serialization failures and unroutable messages park the row in PostgreSQL after four attempts and log `outbox_publish_parked`. After repairing the cause, a super admin can call `POST /outbox/{event_id}/republish` using the logged event ID. The API records who requested republishing and keeps the original event ID. A parked order event holds back later versions of that order. Commands and other orders can still publish.
+
+Super admins can inspect failures across all organizations with `GET /failed-jobs`, including maintenance failures and quarantined messages with no organization. The replay API is tenant-scoped. Maintenance and quarantined failures are visible for diagnosis and cannot be replayed through it.
 
 
 ## Reservation crash recovery

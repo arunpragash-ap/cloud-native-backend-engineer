@@ -59,3 +59,28 @@ class EventContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope["schema_version"], schema)
         self.assertEqual(envelope["payload"], payload)
         self.assertEqual(canonical(envelope)["channel"], "storefront")
+
+
+class DeliveryFailures(unittest.IsolatedAsyncioTestCase):
+    async def test_handler_bug_retries_but_invalid_input_does_not(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from app import events
+
+        message = SimpleNamespace(headers={"x-correlation-id": "failure-test"},
+                                  message_id=str(uuid4()), ack=AsyncMock())
+        with patch("app.events.redirect", new_callable=AsyncMock) as redirect:
+            await events.delivery_attempt(None, message, events.AUDIT, "invalid_event", AsyncMock(side_effect=KeyError))
+            self.assertEqual(redirect.await_args.args[2], f"{events.AUDIT}.retry.{events.STEPS[0]}")
+            message.headers["x-retries"] = len(events.STEPS)
+            await events.delivery_attempt(None, message, events.AUDIT, "invalid_event", AsyncMock(side_effect=TypeError))
+            self.assertEqual(redirect.await_args.args[2:], (events.DLQ, {**message.headers,
+                "reason": "retry_exhausted", "original_queue": events.AUDIT}))
+
+            async def malformed():
+                with events.message_input():
+                    raise KeyError("missing field")
+
+            await events.delivery_attempt(None, message, events.AUDIT, "invalid_event", malformed)
+            self.assertEqual(redirect.await_args.args[3]["reason"], "invalid_event")
+            self.assertEqual(message.ack.await_count, 3)

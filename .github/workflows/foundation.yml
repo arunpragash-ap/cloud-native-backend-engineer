@@ -37,6 +37,14 @@ jobs:
         run: |
           docker compose run --rm --no-deps migrate python -m tests.retry_replay
           docker compose logs --no-log-prefix worker | python3 tests/retry_timing.py
+      - name: Verify automatic recovery after a one-minute RabbitMQ outage
+        run: |
+          docker compose stop rabbitmq
+          docker compose exec -T api python -m tests.broker_outage submit
+          sleep 60
+          docker compose exec -T api python -m tests.broker_outage offline
+          docker compose up -d --wait --wait-timeout 90 rabbitmq
+          docker compose exec -T api python -m tests.broker_outage recover
       - name: Verify health during database loss and stalled event loops
         run: |
           docker compose exec -T api python -m tests.live_health healthy
