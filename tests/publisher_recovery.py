@@ -96,7 +96,8 @@ async def verify():
         for version in (4,3):
             ids[version] = str(uuid4())
             await channel.default_exchange.publish(aio_pika.Message(
-                json.dumps({**envelope,"order_version":version}).encode(), message_id=ids[version]),
+                json.dumps({**envelope,"order_version":version}).encode(), message_id=ids[version],
+                headers={"x-correlation-id":"deferral-test"}),
                 routing_key=events.AUDIT)
         async with asyncio.timeout(8):
             while True:
@@ -134,15 +135,16 @@ async def verify():
         bad_id = str(uuid4())
         await channel.default_exchange.publish(aio_pika.Message(
             json.dumps({**envelope,"order_version":6}).encode(), message_id=bad_id,
-            headers={"x-deferrals":len(events.STEPS),"x-retries":0}), routing_key=events.AUDIT)
-        dead = await channel.get_queue(events.DLQ)
+            headers={"x-deferrals":len(events.STEPS),"x-retries":0,"x-correlation-id":"deferral-test"}), routing_key=events.AUDIT)
         async with asyncio.timeout(5):
-            while not (msg := await dead.get(fail=False)):
+            while True:
+                async with db.connection() as conn:
+                    failure = await (await conn.execute("""SELECT reason,retries FROM fulfillment.failed_jobs
+                        WHERE message_id=%s AND consumer=%s""", (bad_id, events.AUDIT))).fetchone()
+                if failure:
+                    break
                 await asyncio.sleep(.1)
-        assert msg.message_id == bad_id and msg.headers["reason"] == "prerequisite_missing", (
-            msg.message_id, msg.headers, msg.body)
-        assert msg.headers["x-retries"] == 0
-        await msg.ack()
+        assert failure == ("prerequisite_missing", 0), failure
 
         # An unroutable publish must stay pending. Recover once its target exists.
         missing = "ci." + str(uuid4())
@@ -169,6 +171,50 @@ async def verify():
                     await asyncio.sleep(.1)
         assert routed.message_id == str(row[0])
         await routed.ack()
+        # A poisoned order event parks and keeps its later versions gated.
+        async with db.connection() as conn:
+            await events.append_event(conn, fixture("north"), order, "ShipmentCreated", {}, "park-test")
+            await events.append_event(conn, fixture("north"), order, "ShipmentCreated", {}, "park-test")
+            first_id, second_id = [r[0] for r in await (await conn.execute("""SELECT event_id FROM fulfillment.outbox
+                WHERE order_id=%s AND order_version IN (5,6) ORDER BY order_version""", (order,))).fetchall()]
+            # Use an unbound topic key. An exchange with its normal audit wildcard would accept it.
+        # Only intercept the targeted event; keep real database leasing and broker confirms.
+        empty_topic = await channel.declare_exchange(events.EXCHANGE + ".park", aio_pika.ExchangeType.TOPIC)
+
+        class ParkExchange:
+            async def publish(self, message, **kwargs):
+                if message.message_id == str(first_id):
+                    await empty_topic.publish(message, **kwargs)
+                else:
+                    await exchange.publish(message, **kwargs)
+
+        class ParkChannel:
+            default_exchange = channel.default_exchange
+
+            async def get_exchange(self, *args, **kwargs):
+                return ParkExchange()
+
+        for attempt in range(1, events.MAX_PUBLISH_FAILURES + 1):
+            async with asyncio.timeout(8):
+                while True:
+                    try:
+                        if not await events.publish_one(db, ParkChannel()):
+                            await asyncio.sleep(.1)
+                    except aio_pika.exceptions.DeliveryError:
+                        break
+            async with db.connection() as conn:
+                attempts, parked = await (await conn.execute("""SELECT publish_attempts,publish_failed_at FROM fulfillment.outbox
+                    WHERE event_id=%s""", (first_id,))).fetchone()
+                assert attempts == attempt and bool(parked) == (attempt == events.MAX_PUBLISH_FAILURES)
+                if not parked:
+                    await conn.execute("UPDATE fulfillment.outbox SET lease_until=now() WHERE event_id=%s", (first_id,))
+        while await events.publish_one(db, ParkChannel()):
+            pass
+        async with db.connection() as conn:
+            rows = await (await conn.execute("""SELECT published_at,publish_attempts,lease_token FROM fulfillment.outbox
+                WHERE event_id IN (%s,%s) ORDER BY order_version""", (first_id, second_id))).fetchall()
+        assert rows == [(None, events.MAX_PUBLISH_FAILURES, None), (None, 0, None)], rows
+        await empty_topic.delete()
     finally:
         await broker.close()
         await db.close()

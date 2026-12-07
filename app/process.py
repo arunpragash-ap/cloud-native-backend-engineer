@@ -7,13 +7,10 @@ import signal
 import time
 from uuid import UUID
 
-import psycopg
-from psycopg_pool import PoolTimeout
-
 import aio_pika
 
-from app.common import QUEUE, correlation_id, database_check, log, pool
-from app import events, payment, refunds, reservation, shipping
+from app.common import QUEUE, database_check, log, pool
+from app import events, failed_jobs, payment, refunds, reservation, shipping
 from app.health import ProcessHealth
 
 
@@ -31,37 +28,43 @@ async def run(role):
     publisher = None
     last_retention = 0
 
-    async def consume(message):
+    workers = set()
+    subscriptions = []
+    slots = asyncio.Semaphore(max(1, int(os.environ.get("WORKER_CONCURRENCY", "4"))))
+    prefetch = max(1, int(os.environ.get("WORKER_PREFETCH_PER_QUEUE", "1")))
+
+    async def consume(channel, message):
+        async def handle():
+            message_id = UUID(message.message_id)
+            async with db.connection() as conn:
+                await conn.execute("""INSERT INTO fulfillment.worker_receipts
+                    (message_id, correlation_id) VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+                                   (message_id, message.headers["x-correlation-id"]))
+            log("foundation_delivery", message_id=str(message_id))
+
         value = message.headers.get("x-correlation-id")
         try:
-            message_id = UUID(str(message.message_id))
+            UUID(str(message.message_id))
             if not isinstance(value, str) or not value or len(value) > 128 or "\x00" in value:
                 raise ValueError("invalid correlation header")
         except ValueError:
             log("malformed_delivery", level="warning",
                 correlation_id=str(value)[:128] if value is not None else None)
-            await message.reject(requeue=False)
-            return
+        await events.delivery_attempt(channel, message, QUEUE, "malformed_delivery", handle)
 
-        token = correlation_id.set(value)
-        health.delivery_started = time.monotonic()  # prefetch_count=1
+    async def tracked(handler, message):
+        task = asyncio.current_task()
+        workers.add(task)
         try:
-            async with db.connection() as conn:
-                await conn.execute("""INSERT INTO fulfillment.worker_receipts
-                    (message_id, correlation_id) VALUES (%s,%s) ON CONFLICT DO NOTHING""",
-                                   (message_id, value))
-        except (psycopg.OperationalError, psycopg.InterfaceError, PoolTimeout):
-            log("delivery_database_unavailable", level="warning")
-            await message.reject(requeue=True)
-        except Exception as exc:
-            log("delivery_failed", level="error", error=type(exc).__name__)
-            await message.reject(requeue=False)
-        else:
-            await message.ack()
-            log("foundation_delivery", message_id=str(message_id))
+            async with slots:
+                if stop.is_set():
+                    # Closing the channel returns untouched deliveries to the broker.
+                    return
+                health.inflight[task] = time.monotonic()
+                await handler(message)
         finally:
-            health.delivery_started = None
-            correlation_id.reset(token)
+            health.inflight.pop(task, None)
+            workers.discard(task)
 
     try:
         while not stop.is_set():
@@ -79,27 +82,29 @@ async def run(role):
                     if role == "publisher":
                         publisher = asyncio.create_task(events.publisher_loop(db, channel))
                     if role == "worker":
-                        await channel.set_qos(prefetch_count=1)
-                        queue = await channel.declare_queue(QUEUE, durable=True)
-                        await queue.consume(consume)
-                        audit = await channel.get_queue(events.AUDIT)
-                        await audit.consume(partial(events.audit_delivery, db, channel))
-                        reservations = await channel.get_queue(reservation.CONSUMER)
-                        await reservations.consume(partial(reservation.delivery, db, channel))
-                        payments = await channel.get_queue(payment.QUEUE)
-                        await payments.consume(partial(payment.delivery, db, channel))
+                        await channel.set_qos(prefetch_count=prefetch)
+                        await channel.declare_queue(QUEUE, durable=True)
+                        handlers = {
+                            QUEUE: partial(consume, channel),
+                            events.AUDIT: partial(events.audit_delivery, db, channel),
+                            reservation.CONSUMER: partial(reservation.delivery, db, channel),
+                            payment.QUEUE: partial(payment.delivery, db, channel),
+                            refunds.QUEUE: partial(refunds.delivery, db, channel),
+                            events.MAINTENANCE: partial(events.maintain, db, channel),
+                            events.DLQ: partial(failed_jobs.delivery, db, channel),
+                        }
                         for name in (shipping.FULFILLMENT, shipping.NOTIFICATION):
-                            destination = await channel.get_queue(name)
-                            await destination.consume(partial(shipping.delivery, db, channel, queue=name))
-                        compensation_queue = await channel.get_queue(refunds.QUEUE)
-                        await compensation_queue.consume(partial(refunds.delivery, db, channel))
-                        maintenance = await channel.get_queue(events.MAINTENANCE)
-                        await maintenance.consume(partial(events.maintain, db, channel))
+                            handlers[name] = partial(shipping.delivery, db, channel, queue=name)
+                        for name, handler in handlers.items():
+                            queue = await channel.get_queue(name)
+                            tag = await queue.consume(partial(tracked, handler))
+                            subscriptions.append((queue, tag))
                 except Exception as exc:
                     log("broker_setup_failed", error=type(exc).__name__)
                     if broker:
                         await broker.close()
                     broker = None
+                    subscriptions.clear()
             if role == "scheduler" and database_ok and time.monotonic() >= last_retention:
                 try:
                     await events.schedule_retention(db)
@@ -119,6 +124,15 @@ async def run(role):
             except TimeoutError:
                 pass
     finally:
+        if subscriptions and broker and broker.connected.is_set():
+            with suppress(Exception):
+                await asyncio.wait_for(asyncio.gather(*(q.cancel(t) for q, t in subscriptions)), timeout=2)
+        if workers:
+            _, pending = await asyncio.wait(tuple(workers), timeout=events.JOB_TIMEOUT + 4)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         if publisher:
             publisher.cancel()
             with suppress(asyncio.CancelledError):

@@ -1,6 +1,10 @@
 x-tests: &tests
   - ./tests:/srv/tests:ro
 services:
+  migrate:
+    volumes: *tests
+    environment:
+      BROKER_URL: amqp://fulfillment:${BROKER_PASSWORD:-local_broker}@rabbitmq/
   api:
     volumes: *tests
   worker:

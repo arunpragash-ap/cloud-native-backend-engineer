@@ -1,13 +1,15 @@
 """Install the local interview fixtures explicitly, using the migration role."""
 import asyncio
 import hashlib
+import json
 import os
 from uuid import NAMESPACE_DNS, uuid5
 
 import psycopg
 from argon2 import PasswordHasher
+from psycopg.types.json import Jsonb
 
-from app import payment, reservation, shipping
+from app import events, payment, reservation, shipping
 from app.orders import Submission, ingest
 
 
@@ -59,6 +61,22 @@ async def seed_channel_orders():
                 WHERE order_id=%s ORDER BY warehouse_id""", (order,))).fetchall()
             await shipping.apply_update(db, org, order, delivered[0], "delivered", name)
             await shipping.apply_update(db, org, order, failed[0], "failed", name)
+
+        # A deterministic operator-replay sample referencing a real order event.
+        source = await (await db.execute("""SELECT event_id,payload FROM fulfillment.outbox
+            WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
+        if not source:
+            return
+        event_id, payload = source
+        body = json.dumps(dict(kind="event", event_type="OrderCreated", schema_version=1,
+                               organization_id=str(org), order_id=str(order), order_version=1,
+                               business_key=None, payload=payload)).encode()
+        await db.execute("""INSERT INTO fulfillment.failed_jobs
+            (id,organization_id,consumer,message_id,body,headers,reason,retries)
+            VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3) ON CONFLICT (id) DO NOTHING""",
+            (fixture("demo-failed-audit"), org, events.AUDIT, event_id, body,
+             Jsonb({"x-correlation-id": "demo-failed-audit"})))
+
 
 def main():
     hasher = PasswordHasher()

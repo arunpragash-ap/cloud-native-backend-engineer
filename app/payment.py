@@ -87,22 +87,28 @@ async def apply_result(db, org, order, provider_ref, captured, correlation):
         await events.append_event(db, org, order, "PaymentDeclined", {"provider_ref": str(provider_ref)}, correlation)
 
 
-async def verify_payment(db, org, order, attempt, correlation):
+class ProviderUnavailable(Exception):
+    pass
+
+
+async def verify_payment(db, org, order, attempt, correlation, retries=0):
     state = await lock_order(db, org, order)
     if not state or state[:2] != ("inventory_reserved", attempt):
         return
     if await expire(db, org, order, attempt, correlation):
         return
     scenario = state[4]
-    delay = {"delay": 5, "outage": 15}.get(scenario)
+    if scenario == "outage" and retries < 2:
+        raise ProviderUnavailable("Simulated payment provider outage")
+    delay = 5 if scenario == "delay" else None
     row = await (await db.execute("""INSERT INTO fulfillment.payments
         (organization_id,order_id,attempt_version,amount_minor,currency,scenario,status,ready_at)
         VALUES (%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+make_interval(secs => %s))
         ON CONFLICT (organization_id,order_id,attempt_version) DO NOTHING RETURNING provider_ref""",
         (org, order, attempt, state[2], state[3], scenario,
-         "unavailable" if scenario == "outage" else "pending", delay))).fetchone()
-    if row and scenario in ("success", "fail"):
-        await apply_result(db, org, order, row[0], scenario == "success", correlation)
+         "pending", delay))).fetchone()
+    if row and scenario in ("success", "fail", "outage"):
+        await apply_result(db, org, order, row[0], scenario != "fail", correlation)
 
 
 async def schedule_due(pool):
@@ -132,33 +138,32 @@ async def schedule_due(pool):
 
 
 async def delivery(pool, channel, message):
-    async with message.process(requeue=True):
+    async def handle():
         correlation = message.headers.get("x-correlation-id")
-        try:
-            envelope = json.loads(message.body)
-            org = UUID(envelope["organization_id"])
-            order = UUID(envelope["order_id"])
-            kind, event_type = envelope["kind"], envelope["event_type"]
-            if not isinstance(correlation, str) or not correlation:
-                raise ValueError("Missing correlation ID")
-            async with pool.connection() as db:
-                if (kind, event_type) == ("event", "InventoryReserved"):
-                    payload = events.canonical(envelope)
-                    # Version one predates reallocation and always refers to the initial hold.
-                    attempt = 1 if envelope["schema_version"] == 1 else int(payload["attempt_version"])
-                    await verify_payment(db, org, order, attempt, correlation)
-                elif (kind, event_type) == ("command", "ExpireReservation"):
-                    attempt = int(envelope["payload"]["attempt_version"])
-                    await expire(db, org, order, attempt, correlation)
-                elif (kind, event_type) == ("command", "CompletePayment"):
-                    reference = UUID(envelope["payload"]["provider_ref"])
-                    due = await (await db.execute("""SELECT 1 FROM fulfillment.payments
-                        WHERE provider_ref=%s AND organization_id=%s AND order_id=%s
-                        AND ready_at<=clock_timestamp()""", (reference, org, order))).fetchone()
-                    if due:
-                        await apply_result(db, org, order, reference, True, correlation)
-                else:
-                    raise ValueError("Invalid payment delivery")
-        except (ValueError, KeyError, TypeError):
-            await events.redirect(channel, message, events.DLQ,
-                                  {**message.headers, "reason": "invalid_payment_message", "original_queue": QUEUE})
+        envelope = json.loads(message.body)
+        org = UUID(envelope["organization_id"])
+        order = UUID(envelope["order_id"])
+        kind, event_type = envelope["kind"], envelope["event_type"]
+        if not isinstance(correlation, str) or not correlation:
+            raise ValueError("Missing correlation ID")
+        async with pool.connection() as db:
+            if (kind, event_type) == ("event", "InventoryReserved"):
+                payload = events.canonical(envelope)
+                # Version one predates reallocation and always refers to the initial hold.
+                attempt = 1 if envelope["schema_version"] == 1 else int(payload["attempt_version"])
+                await verify_payment(db, org, order, attempt, correlation,
+                                     events.attempt_count(message.headers, "x-retries"))
+            elif (kind, event_type) == ("command", "ExpireReservation"):
+                attempt = int(envelope["payload"]["attempt_version"])
+                await expire(db, org, order, attempt, correlation)
+            elif (kind, event_type) == ("command", "CompletePayment"):
+                reference = UUID(envelope["payload"]["provider_ref"])
+                due = await (await db.execute("""SELECT 1 FROM fulfillment.payments
+                    WHERE provider_ref=%s AND organization_id=%s AND order_id=%s
+                    AND ready_at<=clock_timestamp()""", (reference, org, order))).fetchone()
+                if due:
+                    await apply_result(db, org, order, reference, True, correlation)
+            else:
+                raise ValueError("Invalid payment delivery")
+
+    await events.delivery_attempt(channel, message, QUEUE, "invalid_payment_message", handle)

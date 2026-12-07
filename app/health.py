@@ -7,7 +7,7 @@ from threading import Thread
 class ProcessHealth:
     def __init__(self, role):
         self.role = role
-        self.delivery_started = None
+        self.inflight = {}
         self.sample = (0, False, None if role == "scheduler" else False)
 
     def update(self, database, broker):
@@ -16,7 +16,7 @@ class ProcessHealth:
     def report(self):
         updated, database, broker = self.sample
         responsive = time.monotonic() - updated < 10
-        started = self.delivery_started
+        started = min(tuple(self.inflight.values()), default=None)
         age = 0 if started is None else time.monotonic() - started
         ok = age < 30 and responsive and database and broker is not False
         return (200 if ok else 503), {

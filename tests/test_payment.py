@@ -102,7 +102,6 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduler_completes_delay_and_expires_timeout(self):
         delayed = await self.submit("delay")
         outage = await self.submit("outage")
-        await self.payment_row(outage, "unavailable")
         await self.payment_row(delayed, "pending")
         await self.payment_row(delayed, "captured")
         await self.assert_state(delayed, "payment_confirmed", "committed", 0, 1, 0)

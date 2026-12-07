@@ -79,6 +79,11 @@ services:
       test: ["CMD", "python", "-m", "app.probe", "8000", "/readyz"]
   worker:
     <<: *app
+    stop_grace_period: 30s
+    environment:
+      <<: *runtime
+      WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-4}"
+      WORKER_PREFETCH_PER_QUEUE: "${WORKER_PREFETCH_PER_QUEUE:-1}"
     command: ["python", "-m", "app.process", "worker"]
     healthcheck: *process-health
   publisher:

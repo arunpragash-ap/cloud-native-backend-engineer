@@ -89,9 +89,13 @@ async def webhook(provider: Literal["payment", "shipping"], request: Request):
     return {"duplicate": False}
 
 
+class DispatchResult(BaseModel):
+    status: Literal["dispatched", "reallocated", "failed"]
+
+
 @router.post("/organizations/{org_id}/orders/{order_id}/shipments/{provider_ref}/dispatch")
 async def dispatch(org_id: UUID, order_id: UUID, provider_ref: UUID, request: Request,
-                   actor: Principal = Depends(require(Action.SHIPMENT_DISPATCH))):
+                   actor: Principal = Depends(require(Action.SHIPMENT_DISPATCH))) -> DispatchResult:
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
         row = await (await db.execute("""SELECT warehouse_id FROM fulfillment.shipments
@@ -102,7 +106,7 @@ async def dispatch(org_id: UUID, order_id: UUID, provider_ref: UUID, request: Re
         result = await shipping.apply_update(db, org_id, order_id, provider_ref, "dispatched", correlation_id.get())
         if not result:
             raise HTTPException(409, "Shipment is no longer eligible for dispatch")
-    return {"status": result}
+    return DispatchResult(status=result)
 
 def sign_command():
     parser = argparse.ArgumentParser(description="Sign a local demo webhook and print a curl command.")

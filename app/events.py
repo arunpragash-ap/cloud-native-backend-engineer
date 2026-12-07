@@ -1,5 +1,6 @@
 """Durable outbox, direct delivery lanes and the order audit consumer."""
 import asyncio
+import base64
 import json
 import time
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ import aio_pika
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.common import log
+from app.common import QUEUE, correlation_id, log
 
 EXCHANGE = "fulfillment.events"
 AUDIT = "order.audit"
@@ -34,6 +35,18 @@ ROUTES = {
 }
 STEPS = (1000, 4000, 16000)
 MAX_DEFERRAL_AGE = 120
+JOB_TIMEOUT = 20
+MAX_PUBLISH_FAILURES = 4
+
+
+class PermanentDeliveryError(Exception):
+    pass
+
+
+class DeliveryHandoffError(Exception):
+    pass
+
+
 TARGETS = {AUDIT, MAINTENANCE, *(q for _, q in ROUTES.values())}
 
 
@@ -46,7 +59,7 @@ async def topology(channel):
     await audit.bind(exchange, "#")
     await channel.declare_queue(MAINTENANCE, durable=True)
     await channel.declare_queue(DLQ, durable=True)
-    for target in sorted(TARGETS):
+    for target in sorted(TARGETS | {DLQ, QUEUE}):
         await declare_delay_lanes(channel, target)
 
 
@@ -89,7 +102,8 @@ async def publish_one(pool, channel, *, after_confirm=None):
     async with pool.connection() as db, db.cursor(row_factory=dict_row) as cur:
         await cur.execute("""WITH candidate AS (
             SELECT pending.event_id FROM fulfillment.outbox pending
-            WHERE pending.published_at IS NULL AND (pending.lease_until IS NULL OR pending.lease_until<=now())
+            WHERE pending.published_at IS NULL AND pending.publish_failed_at IS NULL
+            AND (pending.lease_until IS NULL OR pending.lease_until<=now())
             AND (pending.kind='command' OR NOT EXISTS (
                 SELECT 1 FROM fulfillment.outbox prior
                 WHERE prior.kind='event' AND prior.order_id=pending.order_id
@@ -102,13 +116,35 @@ async def publish_one(pool, channel, *, after_confirm=None):
         row = await cur.fetchone()
     if not row:
         return False
-    envelope = {key: row[key] for key in ("kind","event_type","schema_version","organization_id",
-                                           "order_id","order_version","business_key","payload")}
-    headers = {"x-correlation-id": row["correlation_id"]}
-    message = aio_pika.Message(json.dumps(envelope, default=str).encode(), headers=headers,
-                               message_id=str(row["event_id"]), delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
-    exchange = await channel.get_exchange(row["exchange_name"], ensure=False) if row["exchange_name"] else channel.default_exchange
-    await exchange.publish(message, routing_key=row["routing_key"], mandatory=True, timeout=3)
+    try:
+        envelope = {key: row[key] for key in ("kind","event_type","schema_version","organization_id",
+                                               "order_id","order_version","business_key","payload")}
+        headers = {"x-correlation-id": row["correlation_id"]}
+        body, message_id = json.dumps(envelope, default=str).encode(), row["event_id"]
+        if row["kind"] == "command" and row["event_type"] == "ReplayFailedJob":
+            payload = row["payload"]
+            body = base64.b64decode(payload["body"])
+            message_id = payload["message_id"]
+            headers = {**payload["headers"], "x-replay-id": row["business_key"]}
+        message = aio_pika.Message(body, headers=headers, message_id=str(message_id),
+                                   delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
+        exchange = (await channel.get_exchange(row["exchange_name"], ensure=False)
+                    if row["exchange_name"] else channel.default_exchange)
+        await exchange.publish(message, routing_key=row["routing_key"], mandatory=True, timeout=3)
+    except Exception as exc:
+        async with pool.connection() as db:
+            failure = await (await db.execute("""UPDATE fulfillment.outbox
+                SET publish_attempts=publish_attempts+1,publish_failure=%s,
+                    publish_failed_at=CASE WHEN publish_attempts+1 >= %s THEN now() END,
+                    lease_until=CASE WHEN publish_attempts+1 < %s THEN lease_until END,
+                    lease_token=CASE WHEN publish_attempts+1 < %s THEN lease_token END
+                WHERE event_id=%s AND lease_token=%s RETURNING publish_failed_at""",
+                (type(exc).__name__, MAX_PUBLISH_FAILURES, MAX_PUBLISH_FAILURES, MAX_PUBLISH_FAILURES,
+                 row["event_id"], token))).fetchone()
+        if failure and failure[0]:
+            log("outbox_publish_parked", level="error", event_id=str(row["event_id"]),
+                order_id=str(row["order_id"]), destination=row["routing_key"], error=type(exc).__name__)
+        raise
     if after_confirm:
         await after_confirm(row["event_id"])
     async with pool.connection() as db:
@@ -162,28 +198,83 @@ async def apply_audit(db, event_id, event):
 async def redirect(channel, message, target, headers):
     copy = aio_pika.Message(message.body, message_id=message.message_id, headers=headers,
                             delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
-    await channel.default_exchange.publish(copy, routing_key=target, mandatory=True, timeout=3)
+    try:
+        await channel.default_exchange.publish(copy, routing_key=target, mandatory=True, timeout=3)
+    except Exception as exc:
+        raise DeliveryHandoffError(target) from exc
+
+
+def attempt_count(headers, key):
+    count = headers.get(key, 0)
+    if type(count) is not int or not 0 <= count <= len(STEPS):
+        raise ValueError("Invalid delivery counter")
+    return count
+
+
+async def delivery_attempt(channel, message, target, invalid_reason, handle):
+    headers = dict(message.headers)
+    correlation = headers.get("x-correlation-id")
+    valid_correlation = (isinstance(correlation, str) and 0 < len(correlation) <= 128
+                         and "\x00" not in correlation)
+    token = correlation_id.set(correlation if valid_correlation else None)
+    try:
+        completed = False
+        try:
+            retries = attempt_count(headers, "x-retries")
+            UUID(str(message.message_id))
+            if not valid_correlation:
+                raise ValueError("Invalid correlation ID")
+            async with asyncio.timeout(JOB_TIMEOUT):
+                await handle()
+        except DeliveryHandoffError:
+            raise
+        except PermanentDeliveryError as exc:
+            reason = str(exc)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            reason = invalid_reason
+        except Exception as exc:
+            log("delivery_attempt_failed", level="warning", consumer=target,
+                message_id=message.message_id, attempt=retries + 1, error=type(exc).__name__)
+            if retries < len(STEPS):
+                await redirect(channel, message, f"{target}.retry.{STEPS[retries]}",
+                               {**headers, "x-retries": retries + 1})
+                reason = None
+            else:
+                reason = "retry_exhausted"
+        else:
+            reason = None
+            completed = True
+        if reason:
+            await redirect(channel, message, DLQ, {**headers, "reason": reason, "original_queue": target})
+    except Exception as exc:
+        # Preserve the original if the broker cannot confirm a retry or DLQ handoff.
+        log("delivery_handoff_failed", level="error", consumer=target, error=type(exc).__name__)
+        await asyncio.sleep(1)
+        await message.reject(requeue=True)
+    else:
+        await message.ack()
+        if completed and retries:
+            log("delivery_retry_completed", consumer=target, message_id=message.message_id, attempt=retries + 1)
+    finally:
+        correlation_id.reset(token)
 
 
 async def audit_delivery(pool, channel, message):
-    async with message.process(requeue=True):
+    async def handle():
         headers = dict(message.headers)
-        try:
-            event = json.loads(message.body)
-            async with pool.connection() as db:
-                applied = await apply_audit(db, UUID(message.message_id), event)
-            if applied:
-                return
-            count = int(headers.get("x-deferrals", 0))
-            started = float(headers.get("x-first-deferred", time.time()))
-            if count < len(STEPS) and time.time() - started < MAX_DEFERRAL_AGE:
-                headers.update({"x-deferrals": count+1, "x-first-deferred": started})
-                await redirect(channel, message, f"{AUDIT}.defer.{STEPS[count]}", headers)
-                return
-            reason = "prerequisite_missing"
-        except (ValueError, KeyError, TypeError):
-            reason = "invalid_event"
-        await redirect(channel, message, DLQ, {**headers, "reason": reason, "original_queue": AUDIT})
+        event = json.loads(message.body)
+        async with pool.connection() as db:
+            applied = await apply_audit(db, UUID(message.message_id), event)
+        if applied:
+            return
+        count = attempt_count(headers, "x-deferrals")
+        started = float(headers.get("x-first-deferred", time.time()))
+        if count >= len(STEPS) or time.time() - started >= MAX_DEFERRAL_AGE:
+            raise PermanentDeliveryError("prerequisite_missing")
+        headers.update({"x-deferrals": count + 1, "x-first-deferred": started})
+        await redirect(channel, message, f"{AUDIT}.defer.{STEPS[count]}", headers)
+
+    await delivery_attempt(channel, message, AUDIT, "invalid_event", handle)
 
 
 async def schedule_retention(pool):
@@ -193,17 +284,12 @@ async def schedule_retention(pool):
 
 
 async def maintain(pool, channel, message):
-    async with message.process(requeue=True):
-        try:
-            event = json.loads(message.body)
-            valid = (event["kind"] == "command" and event["event_type"] == "OutboxRetention"
-                     and event["organization_id"] is None)
-        except (ValueError, KeyError, TypeError):
-            valid = False
-        if not valid:
-            await redirect(channel, message, DLQ, {**message.headers, "reason": "unsupported_command",
-                                                   "original_queue": MAINTENANCE})
-            return
+    async def handle():
+        event = json.loads(message.body)
+        if (event["kind"], event["event_type"], event["organization_id"]) != ("command", "OutboxRetention", None):
+            raise ValueError("Unsupported maintenance command")
         async with pool.connection() as db:
             await db.execute("""DELETE FROM fulfillment.outbox
                 WHERE published_at < now()-interval '7 days' AND lease_token IS NULL""")
+
+    await delivery_attempt(channel, message, MAINTENANCE, "unsupported_command", handle)

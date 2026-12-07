@@ -64,6 +64,10 @@ Expiry, polling, refund and label-void commands and shipment-leg events use the 
 
 Retry, deferral and replay deliveries target one consumer queue through the RabbitMQ default exchange using the original queue name as the routing key. A separate deferral counter and maximum age bound prerequisite checks. Reaching either limit records `prerequisite_missing` in the dead-letter message. The DLQ consumer persists the failure before acknowledging. An authorized operator replays it through the API, which records the audit and enqueues an outbox command for the failed consumer in one transaction.
 
+Worker failures have three delayed retries after the initial attempt. The DLQ consumer delays persistence retries during database outages and keeps the envelope until the database commits it. An operator replay keeps the original message ID and grants a fresh retry budget. If a replay also exhausts its budget, it creates a new failed-job record and retains the first attempt's audit history.
+
+Publisher failures stay in the outbox. After four failed attempts the row is parked and the publisher emits an error with its event ID. A parked event gates subsequent versions of its order. Other orders and commands can continue.
+
 ## Reservation and redelivery
 
 ```mermaid

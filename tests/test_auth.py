@@ -92,7 +92,8 @@ class TenantAccessTest(unittest.TestCase):
     def test_matrix(self):
         # An explicit expectation for each action makes additions require a test decision.
         everyone = {"super_admin", "organization_admin", "warehouse_manager", "api_client"}
-        expected = {Action.ORDER_SUBMIT: everyone - {"warehouse_manager"},
+        expected = {Action.JOB_REPLAY: {"super_admin", "organization_admin"},
+                    Action.ORDER_SUBMIT: everyone - {"warehouse_manager"},
                     Action.ORDER_READ: everyone - {"warehouse_manager"}, Action.SELF_READ: everyone, Action.ORGANIZATION_READ: everyone,
                     Action.INVENTORY_READ: everyone, Action.INVENTORY_ADJUST: everyone - {"api_client"},
                     Action.ORDER_CANCEL: {"super_admin", "organization_admin"}, Action.SHIPMENT_DISPATCH: everyone - {"api_client"}, Action.ALLOCATION_MANAGE: {"super_admin", "organization_admin"}, Action.CATALOG_MANAGE: {"super_admin", "organization_admin"}, Action.WAREHOUSE_READ: everyone, Action.WAREHOUSE_STATUS: everyone - {"api_client"}}

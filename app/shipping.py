@@ -122,33 +122,31 @@ async def schedule_due(pool):
 
 
 async def delivery(pool, channel, message, queue):
-    async with message.process(requeue=True):
+    async def handle():
         correlation = message.headers.get("x-correlation-id")
-        try:
-            envelope = json.loads(message.body)
-            org, order = UUID(envelope["organization_id"]), UUID(envelope["order_id"])
-            kind, name, payload = envelope["kind"], envelope["event_type"], envelope["payload"]
-            if not isinstance(correlation, str) or not correlation:
-                raise ValueError("Missing fulfillment correlation ID")
-            async with pool.connection() as db:
-                if queue == FULFILLMENT and (kind, name) == ("event", "PaymentConfirmed"):
-                    await create_shipments(db, org, order, int(payload["attempt_version"]), correlation)
-                elif queue == FULFILLMENT and (kind, name) == ("command", "SettleLegacyShipmentFailure"):
-                    state = await lock_order(db, org, order)
-                    attempt = int(payload["attempt_version"])
-                    if state and state[0] in ("processing", "shipped") and state[1] == attempt:
-                        await compensation.on_shipment_failure(db, org, order, attempt, correlation)
-                elif queue == FULFILLMENT and (kind, name) == ("command", "UpdateShipment"):
-                    if payload["target"] not in ("dispatched", "delivered", "failed"):
-                        raise ValueError("Invalid shipment status")
-                    await apply_update(db, org, order, UUID(payload["provider_ref"]), payload["target"],
-                                       correlation, expected=payload["expected"])
-                elif queue == NOTIFICATION and (kind, name) == ("event", "ShipmentCreated"):
-                    await db.execute("""INSERT INTO fulfillment.notifications
-                        (event_id,organization_id,order_id,provider_ref) VALUES (%s,%s,%s,%s)
-                        ON CONFLICT DO NOTHING""", (UUID(message.message_id),org,order,UUID(payload["provider_ref"])))
-                else:
-                    raise ValueError("Unexpected fulfillment message")
-        except (ValueError, KeyError, TypeError):
-            await events.redirect(channel, message, events.DLQ,
-                                  {**message.headers, "reason": "invalid_shipment_message", "original_queue": queue})
+        envelope = json.loads(message.body)
+        org, order = UUID(envelope["organization_id"]), UUID(envelope["order_id"])
+        kind, name, payload = envelope["kind"], envelope["event_type"], envelope["payload"]
+        if not isinstance(correlation, str) or not correlation:
+            raise ValueError("Missing fulfillment correlation ID")
+        async with pool.connection() as db:
+            if queue == FULFILLMENT and (kind, name) == ("event", "PaymentConfirmed"):
+                await create_shipments(db, org, order, int(payload["attempt_version"]), correlation)
+            elif queue == FULFILLMENT and (kind, name) == ("command", "SettleLegacyShipmentFailure"):
+                state = await lock_order(db, org, order)
+                attempt = int(payload["attempt_version"])
+                if state and state[0] in ("processing", "shipped") and state[1] == attempt:
+                    await compensation.on_shipment_failure(db, org, order, attempt, correlation)
+            elif queue == FULFILLMENT and (kind, name) == ("command", "UpdateShipment"):
+                if payload["target"] not in ("dispatched", "delivered", "failed"):
+                    raise ValueError("Invalid shipment status")
+                await apply_update(db, org, order, UUID(payload["provider_ref"]), payload["target"],
+                                   correlation, expected=payload["expected"])
+            elif queue == NOTIFICATION and (kind, name) == ("event", "ShipmentCreated"):
+                await db.execute("""INSERT INTO fulfillment.notifications
+                    (event_id,organization_id,order_id,provider_ref) VALUES (%s,%s,%s,%s)
+                    ON CONFLICT DO NOTHING""", (UUID(message.message_id),org,order,UUID(payload["provider_ref"])))
+            else:
+                raise ValueError("Unexpected fulfillment message")
+
+    await events.delivery_attempt(channel, message, queue, "invalid_shipment_message", handle)

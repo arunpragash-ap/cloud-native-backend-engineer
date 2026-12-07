@@ -1,8 +1,6 @@
 """Reserve all lines across eligible warehouses in the same transaction as the inbox and outbox."""
-import asyncio
 import json
 
-from psycopg.errors import LockNotAvailable
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -87,39 +85,28 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
 
 
 async def delivery(pool, channel, message, *, before_transition=None, after_commit=None, after_leg=None):
-    async with message.process(requeue=True):
+    async def handle():
         correlation = message.headers.get("x-correlation-id")
+        event = json.loads(message.body)
+        kind, event_type = event["kind"], event["event_type"]
+        if not isinstance(correlation, str) or not correlation:
+            raise ValueError("Missing reservation correlation ID")
+        if (kind, event_type) == ("event", "OrderCreated"):
+            payload, version = events.canonical(event), event["order_version"]
+        elif (kind, event_type) == ("command", "AllocateOrder"):
+            payload = event["payload"]
+            version = payload["expected_order_version"]
+        else:
+            raise ValueError("Invalid reservation delivery")
         try:
-            event = json.loads(message.body)
-            kind, event_type = event["kind"], event["event_type"]
-            if not isinstance(correlation, str) or not correlation:
-                raise ValueError("Missing reservation correlation ID")
-            if (kind, event_type) == ("event", "OrderCreated"):
-                payload, version = events.canonical(event), event["order_version"]
-            elif (kind, event_type) == ("command", "AllocateOrder"):
-                payload = event["payload"]
-                version = payload["expected_order_version"]
-            else:
-                raise ValueError("Invalid reservation delivery")
-            for attempt in range(3):
-                try:
-                    async with pool.connection() as db:
-                        await db.execute("SET LOCAL lock_timeout='2s'")
-                        applied = await reserve(db, UUID(event["organization_id"]), UUID(event["order_id"]),
-                                                UUID(message.message_id), version, payload, correlation,
-                                                before_transition, after_leg, event_type)
-                    break
-                except LockNotAvailable:
-                    if attempt == 2:
-                        raise
-                    await asyncio.sleep(.1 * (attempt + 1))
-        except AllocationMismatch:
-            await events.redirect(channel, message, events.DLQ,
-                                  {**message.headers, "reason": "allocation_mismatch", "original_queue": CONSUMER})
-            return
-        except (ValueError, KeyError, TypeError):
-            await events.redirect(channel, message, events.DLQ,
-                                  {**message.headers, "reason": "invalid_event", "original_queue": CONSUMER})
-            return
+            async with pool.connection() as db:
+                await db.execute("SET LOCAL lock_timeout='2s'")
+                applied = await reserve(db, UUID(event["organization_id"]), UUID(event["order_id"]),
+                                        UUID(message.message_id), version, payload, correlation,
+                                        before_transition, after_leg, event_type)
+        except AllocationMismatch as exc:
+            raise events.PermanentDeliveryError("allocation_mismatch") from exc
         if applied and after_commit:
             await after_commit()
+
+    await events.delivery_attempt(channel, message, CONSUMER, "invalid_event", handle)

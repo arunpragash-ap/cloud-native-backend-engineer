@@ -3,6 +3,7 @@ import json
 from uuid import UUID
 
 from app import events
+from app.common import log
 
 QUEUE = "compensation"
 
@@ -15,6 +16,13 @@ async def request(db, org, order, reference, amount, reason, correlation):
     if inserted.rowcount:
         await events.command(db, org, order, "RefundPayment", str(reference), QUEUE,
                              {"provider_ref": str(reference)}, correlation)
+    else:
+        existing = await (await db.execute("""SELECT amount_minor FROM fulfillment.refund_operations
+            WHERE provider_ref=%s""", (reference,))).fetchone()
+        if existing and existing[0] != amount:
+            log("refund_amount_conflict", level="error", provider_ref=str(reference),
+                existing_amount_minor=existing[0], requested_amount_minor=amount)
+
 
 
 async def execute(pool, org, order, reference, correlation, after_provider=None):
@@ -46,17 +54,15 @@ async def execute(pool, org, order, reference, correlation, after_provider=None)
 
 
 async def delivery(pool, channel, message):
-    async with message.process(requeue=True):
-        try:
-            event = json.loads(message.body)
-            if (event["kind"], event["event_type"]) == ("event", "OrderCancelled"):
-                # Cancellation effects were committed atomically with this event.
-                return
-            if (event["kind"], event["event_type"]) != ("command", "RefundPayment"):
-                raise ValueError("Unexpected compensation message")
-            correlation = message.headers["x-correlation-id"]
-            await execute(pool, UUID(event["organization_id"]), UUID(event["order_id"]),
-                          UUID(event["payload"]["provider_ref"]), correlation)
-        except (ValueError, KeyError, TypeError):
-            await events.redirect(channel, message, events.DLQ,
-                                  {**message.headers, "reason": "invalid_compensation", "original_queue": QUEUE})
+    async def handle():
+        event = json.loads(message.body)
+        if (event["kind"], event["event_type"]) == ("event", "OrderCancelled"):
+            # Cancellation effects were committed atomically with this event.
+            return
+        if (event["kind"], event["event_type"]) != ("command", "RefundPayment"):
+            raise ValueError("Unexpected compensation message")
+        correlation = message.headers["x-correlation-id"]
+        await execute(pool, UUID(event["organization_id"]), UUID(event["order_id"]),
+                      UUID(event["payload"]["provider_ref"]), correlation)
+
+    await events.delivery_attempt(channel, message, QUEUE, "invalid_compensation", handle)
