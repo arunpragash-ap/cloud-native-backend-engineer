@@ -118,12 +118,18 @@ async def verify(phase):
                 await db.execute("""UPDATE fulfillment.outbox SET published_at=now()
                     WHERE order_id=%s AND event_type='RefundPayment' AND published_at IS NULL""", (broken,))
 
+        await db.execute("UPDATE fulfillment.failed_jobs SET failed_at=now()-interval '8 days' WHERE id=%s", (failed_job,))
+        async with httpx.AsyncClient(base_url="http://prometheus:9090") as prometheus:
+            from tests.telemetry_live import until_metric
+            await until_metric(prometheus, 'max(fulfillment_refunds_needing_attention)', lambda n: n >= 1)
+            await until_metric(prometheus, 'max(fulfillment_failed_jobs_stored)', lambda n: n >= 1)
+            await until_metric(prometheus, 'max(fulfillment_failed_jobs_oldest_seconds)', lambda n: n >= 691200)
         await db.execute("UPDATE fulfillment.payment_refunds SET amount_minor=100 WHERE provider_ref=%s", (capture,))
         response = await api.post(f"/organizations/{ORG}/failed-jobs/{failed_job}/replay", headers=auth)
         assert response.status_code == 202, response.text
         await poll(db, """SELECT 1 FROM fulfillment.refund_operations WHERE provider_ref=%s AND status='refunded'""",
                    (capture,))
-        print("One permanent refund failure stayed visible and did not resend. Repair and replay succeeded.")
+        print("One permanent refund failure stayed visible and did not resend. Repair and replay succeeded after eight days.")
         print("Recovered overdue expiry, delayed payment, and both shipment polling states once.")
 
 

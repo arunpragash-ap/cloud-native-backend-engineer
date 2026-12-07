@@ -110,7 +110,7 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
         await consume_stock(db, org, order, attempt, warehouse, correlation)
         delay = {"success": 2, "delay": 5, "outage": 5}.get(state[2])
         await db.execute("""UPDATE fulfillment.shipments SET status='dispatched',dispatched_at=clock_timestamp(),
-            next_update_at=clock_timestamp()+make_interval(secs => %s),poll_retry_after=NULL WHERE provider_ref=%s""", (delay, reference))
+            next_update_at=clock_timestamp()+make_interval(secs => %s),poll_retry_after=NULL,poll_redrives=0 WHERE provider_ref=%s""", (delay, reference))
         await db.execute("UPDATE fulfillment.orders SET status='shipped' WHERE id=%s", (order,))
         await events.append_event(db, org, order, "ShipmentDispatched", payload, correlation)
     if target in ("delivered", "failed"):

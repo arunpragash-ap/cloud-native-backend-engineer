@@ -68,7 +68,8 @@ jobs:
           docker compose stop scheduler
           docker compose exec -T api python -m tests.reconciliation_recovery setup
           docker compose up -d --wait --wait-timeout 90 scheduler
-          docker compose exec -T api python -m tests.reconciliation_recovery verify
+          docker compose run --rm --no-deps migrate python -m tests.reconciliation_recovery verify
+          docker compose run --rm --no-deps migrate python -m tests.redrive_limits
       - name: Verify telemetry and security across replicas
         run: |
           docker compose up -d --wait --wait-timeout 90 --scale api=2 --scale publisher=2 --scale scheduler=2 api publisher scheduler
@@ -79,6 +80,28 @@ jobs:
           docker compose exec -T api python -m tests.telemetry_live backlog
           docker compose logs --no-log-prefix otel-collector | python3 tests/trace_export.py
           if docker compose logs api | grep -F 'ci-secret-never-log'; then exit 1; fi
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
+
+  replicas:
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: compose.yaml:compose.replicas.yaml:tests/compose.ci.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait --wait-timeout 180 --scale api=2 --scale worker=2 api worker publisher scheduler nginx
+      - run: docker compose run --rm --no-deps migrate python -m app.seed
+      - name: Verify the proxy IP trust boundary across API replicas
+        run: |
+          docker compose exec -T --index 1 api python -m tests.proxy_checks first
+          docker compose exec -T --index 2 api python -m tests.proxy_checks second
+          [[ $(docker compose logs --no-log-prefix nginx | awk '$3 ~ /^ci-proxy-first-/ {print $2}' | sort -u | wc -l) -eq 2 ]]
+      - name: Exercise normal and scarce stock with two workers
+        run: |
+          docker compose run --rm --no-deps migrate python -m tests.load_test normal --orders 1000 --concurrency 24
+          docker compose run --rm --no-deps migrate python -m tests.load_test scarce --orders 300 --concurrency 24 --stock 50
       - if: failure()
         run: docker compose logs
       - if: always()

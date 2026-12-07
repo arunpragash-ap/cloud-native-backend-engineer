@@ -108,6 +108,48 @@ async def fetch_jobs(request, org_id):
         return await cur.fetchall()
 
 
+async def recoverable_after_window(db, org, consumer, reason, body):
+    try:
+        event = json.loads(body)
+        if event["kind"] != "command" or UUID(event["organization_id"]) != org:
+            return False
+        name = event["event_type"]
+        order = UUID(event["order_id"])
+        payload = event["payload"]
+        if not isinstance(payload, dict):
+            return False
+        if name in {"RefundPayment", "CompletePayment", "UpdateShipment"}:
+            ref = UUID(payload["provider_ref"])
+    except (ValueError, KeyError, TypeError):
+        return False
+    if (consumer, reason, name) == ("compensation", "refund_amount_mismatch", "RefundPayment"):
+        query = """SELECT 1 FROM fulfillment.refund_operations WHERE organization_id=%s
+            AND order_id=%s AND provider_ref=%s AND status='needs_attention'"""
+        args = (org, order, ref)
+    elif (consumer, reason, name) == ("payment", "retry_exhausted", "ExpireReservation"):
+        attempt = payload.get("attempt_version")
+        if type(attempt) is not int or not 0 < attempt < 2**63:
+            return False
+        query = """SELECT 1 FROM fulfillment.orders WHERE organization_id=%s AND id=%s
+            AND allocation_attempt=%s AND status='inventory_reserved' AND expiry_redrives=6"""
+        args = (org, order, attempt)
+    elif (consumer, reason, name) == ("payment", "retry_exhausted", "CompletePayment"):
+        query = """SELECT 1 FROM fulfillment.payments WHERE organization_id=%s AND order_id=%s
+            AND provider_ref=%s AND status IN ('pending','unavailable') AND completion_redrives=6"""
+        args = (org, order, ref)
+    elif (consumer, reason, name) == ("fulfillment", "retry_exhausted", "UpdateShipment"):
+        expected = payload.get("expected")
+        if expected not in ("created", "dispatched"):
+            return False
+        query = """SELECT 1 FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
+            WHERE s.organization_id=%s AND s.order_id=%s AND s.provider_ref=%s AND s.status=%s
+                AND o.allocation_attempt=s.attempt_version AND s.poll_redrives=6"""
+        args = (org, order, ref, expected)
+    else:
+        return False
+    return bool(await (await db.execute(query, args)).fetchone())
+
+
 @router.post("/organizations/{org_id}/failed-jobs/{job_id}/replay", status_code=202)
 async def replay(org_id: UUID, job_id: UUID, request: Request, actor: Principal = Depends(require(Action.JOB_REPLAY))):
     tenant(actor, org_id)
@@ -119,7 +161,9 @@ async def replay(org_id: UUID, job_id: UUID, request: Request, actor: Principal 
         if not row:
             raise HTTPException(404, "Failed job unavailable")
         consumer, message_id, body, headers, reason, recent = row
-        if consumer not in events.TARGETS or reason not in REPLAY_REASONS or not recent or not message_id:
+        if consumer not in events.TARGETS or reason not in REPLAY_REASONS or not message_id:
+            raise HTTPException(409, "Failed job is ineligible for replay")
+        if not recent and not await recoverable_after_window(db, org_id, consumer, reason, body):
             raise HTTPException(409, "Failed job is ineligible for replay")
         inserted = await db.execute("""INSERT INTO fulfillment.job_replays
             (failed_job_id,actor_id,correlation_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",

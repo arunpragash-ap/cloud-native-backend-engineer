@@ -123,3 +123,12 @@ IF (SELECT count(*) FROM fulfillment.refund_operations WHERE status='refunded' A
 THEN RAISE EXCEPTION 'bad scheduled recovery migration'; END IF;
 END $$;
 SQL
+sql < db/019_recovery_limits.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.orders WHERE expiry_redrives=0) <> 1
+   OR (SELECT count(*) FROM fulfillment.payments WHERE completion_redrives=0) <> 1
+   OR (SELECT count(*) FROM fulfillment.shipments WHERE poll_redrives=0) <> 1
+THEN RAISE EXCEPTION 'bad scheduled recovery counters'; END IF;
+END $$;
+SQL

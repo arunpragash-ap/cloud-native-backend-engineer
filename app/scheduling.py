@@ -6,6 +6,7 @@ from app import events, payment, refunds, shipping, telemetry
 from app.common import log
 
 BATCH = 100
+MAX_REDRIVES = 6
 PERIODS = {"OutboxRetention": 86400, "ReconciliationSweep": 60}
 
 
@@ -22,7 +23,7 @@ async def claim_expiry(db, after_claim=None):
     if rows and after_claim:
         await after_claim()
     for org, order, attempt, due_at in rows:
-        claim = await db.execute("""UPDATE fulfillment.orders o SET expiry_queued_attempt=%s,expiry_retry_after=now()+interval '5 minutes'
+        claim = await db.execute("""UPDATE fulfillment.orders o SET expiry_queued_attempt=%s,expiry_redrives=0,expiry_retry_after=now()+interval '5 minutes'
             WHERE o.id=%s AND o.status='inventory_reserved' AND o.allocation_attempt=%s
                 AND o.confirmed_payment_ref IS NULL AND o.expiry_queued_attempt IS DISTINCT FROM %s
                 AND EXISTS (SELECT 1 FROM fulfillment.reservations r
@@ -42,7 +43,7 @@ async def claim_payments(db):
         WHERE p.ready_at<=now() AND p.status IN ('pending','unavailable') AND NOT p.completion_enqueued
         ORDER BY p.ready_at,p.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
     for org, order, ref, due_at in rows:
-        claim = await db.execute("""UPDATE fulfillment.payments SET completion_enqueued=true,completion_retry_after=now()+interval '5 minutes'
+        claim = await db.execute("""UPDATE fulfillment.payments SET completion_enqueued=true,completion_redrives=0,completion_retry_after=now()+interval '5 minutes'
             WHERE provider_ref=%s AND ready_at<=now() AND status IN ('pending','unavailable') AND NOT completion_enqueued""",
             (ref,))
         if not claim.rowcount:
@@ -60,7 +61,7 @@ async def claim_shipments(db):
             AND o.status IN ('processing','shipped') AND s.status IN ('created','dispatched')
         ORDER BY s.next_update_at,s.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
     for org, order, ref, status, scenario, due_at in rows:
-        claim = await db.execute("""UPDATE fulfillment.shipments SET next_update_at=NULL,poll_retry_after=now()+interval '5 minutes'
+        claim = await db.execute("""UPDATE fulfillment.shipments SET next_update_at=NULL,poll_redrives=0,poll_retry_after=now()+interval '5 minutes'
             WHERE provider_ref=%s AND next_update_at<=now() AND status=%s""", (ref, status))
         if not claim.rowcount:
             continue
@@ -74,7 +75,7 @@ async def claim_periodic(db):
     rows = await (await db.execute("""SELECT j.job_type,j.next_run_at FROM fulfillment.scheduled_jobs j
         WHERE j.next_run_at<=now() AND NOT EXISTS (
             SELECT 1 FROM fulfillment.outbox e WHERE e.event_type=j.job_type AND e.organization_id IS NULL
-                AND e.published_at IS NULL AND e.publish_failed_at IS NULL
+                AND e.kind='command' AND e.published_at IS NULL AND e.publish_failed_at IS NULL
         ) ORDER BY j.next_run_at,j.job_type FOR UPDATE OF j SKIP LOCKED""")).fetchall()
     for name, scheduled_at in rows:
         telemetry.claim_lag(name, scheduled_at)
@@ -100,7 +101,7 @@ async def reconcile_refunds(db):
         WHERE r.status='pending' AND r.reconcile_after<=now() AND NOT EXISTS (
             SELECT 1 FROM fulfillment.outbox e WHERE e.event_type='RefundPayment'
                 AND e.organization_id=r.organization_id AND e.order_id=r.order_id AND e.payload->>'provider_ref'=r.provider_ref::text
-                AND e.published_at IS NULL AND e.publish_failed_at IS NULL
+                AND e.kind='command' AND e.published_at IS NULL AND e.publish_failed_at IS NULL
         ) ORDER BY r.reconcile_after,r.provider_ref LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
     for org, order, ref, due in rows:
         claim = await db.execute("""UPDATE fulfillment.refund_operations
@@ -143,47 +144,51 @@ async def redrive_scheduled(db):
         FROM fulfillment.orders o JOIN fulfillment.reservations r
             ON r.order_id=o.id AND r.attempt_version=o.allocation_attempt AND r.status='active'
         WHERE o.status='inventory_reserved' AND o.confirmed_payment_ref IS NULL
-            AND o.expiry_queued_attempt=o.allocation_attempt
+            AND o.expiry_queued_attempt=o.allocation_attempt AND o.expiry_redrives<%s
             AND r.expires_at<=now()-interval '5 minutes'
         GROUP BY o.id
         UNION ALL
         SELECT 'CompletePayment',p.order_id,p.provider_ref,p.attempt_version,'',
             coalesce(p.completion_retry_after,p.ready_at+interval '5 minutes')
-        FROM fulfillment.payments p WHERE p.completion_enqueued AND p.status IN ('pending','unavailable')
+        FROM fulfillment.payments p WHERE p.completion_enqueued AND p.completion_redrives<%s AND p.status IN ('pending','unavailable')
             AND p.ready_at<=now()-interval '5 minutes'
         UNION ALL
         SELECT 'UpdateShipment',s.order_id,s.provider_ref,s.attempt_version,s.status,
             coalesce(s.poll_retry_after,coalesce(s.dispatched_at,s.created_at)+interval '5 minutes')
         FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
         WHERE o.status IN ('processing','shipped') AND o.allocation_attempt=s.attempt_version
-            AND o.shipping_scenario<>'timeout' AND s.status IN ('created','dispatched') AND s.next_update_at IS NULL
+            AND o.shipping_scenario<>'timeout' AND s.poll_redrives<%s AND s.status IN ('created','dispatched') AND s.next_update_at IS NULL
     ) SELECT o.organization_id,o.id,j.subject,j.job,j.attempt,j.state,j.due_at,o.shipping_scenario
         FROM overdue j JOIN fulfillment.orders o ON o.id=j.order_id
         WHERE j.due_at<=now() AND NOT EXISTS (
             SELECT 1 FROM fulfillment.outbox e WHERE e.order_id=j.order_id AND e.event_type=j.job
-                AND e.published_at IS NULL AND e.publish_failed_at IS NULL AND (
+                AND e.kind='command' AND e.published_at IS NULL AND e.publish_failed_at IS NULL AND (
                     (j.job='ExpireReservation' AND e.payload->>'attempt_version'=j.attempt::text) OR
                     (j.job='CompletePayment' AND e.payload->>'provider_ref'=j.subject::text) OR
                     (j.job='UpdateShipment' AND e.payload->>'provider_ref'=j.subject::text
                         AND e.payload->>'expected'=j.state)
                 )
-        ) ORDER BY j.due_at,j.order_id,j.subject LIMIT %s FOR UPDATE OF o SKIP LOCKED""", (BATCH,))).fetchall()
+        ) ORDER BY j.due_at,j.order_id,j.subject LIMIT %s FOR UPDATE OF o SKIP LOCKED""",
+        (MAX_REDRIVES, MAX_REDRIVES, MAX_REDRIVES, BATCH))).fetchall()
     for org, order, subject, job, attempt, state, due, scenario in rows:
         if job == "ExpireReservation":
-            claim = await db.execute("""UPDATE fulfillment.orders SET expiry_retry_after=now()+interval '5 minutes'
+            claim = await db.execute("""UPDATE fulfillment.orders SET expiry_retry_after=now()+make_interval(mins => least(60, 10 * (1 << least(expiry_redrives,3)))),
+                    expiry_redrives=expiry_redrives+1
                 WHERE id=%s AND status='inventory_reserved' AND allocation_attempt=%s
-                    AND (expiry_retry_after IS NULL OR expiry_retry_after<=now())""", (order, attempt))
+                    AND (expiry_retry_after IS NULL OR expiry_retry_after<=now()) AND expiry_redrives<%s""", (order, attempt, MAX_REDRIVES))
             queue, payload = payment.QUEUE, {"attempt_version": attempt}
         elif job == "CompletePayment":
             claim = await db.execute("""UPDATE fulfillment.payments
-                SET completion_retry_after=now()+interval '5 minutes'
+                SET completion_retry_after=now()+make_interval(mins => least(60, 10 * (1 << least(completion_redrives,3)))),
+                    completion_redrives=completion_redrives+1
                 WHERE provider_ref=%s AND status IN ('pending','unavailable')
-                    AND (completion_retry_after IS NULL OR completion_retry_after<=now())""", (subject,))
+                    AND (completion_retry_after IS NULL OR completion_retry_after<=now()) AND completion_redrives<%s""", (subject, MAX_REDRIVES))
             queue, payload = payment.QUEUE, {"provider_ref": str(subject)}
         else:
-            claim = await db.execute("""UPDATE fulfillment.shipments SET poll_retry_after=now()+interval '5 minutes'
+            claim = await db.execute("""UPDATE fulfillment.shipments SET poll_retry_after=now()+make_interval(mins => least(60, 10 * (1 << least(poll_redrives,3)))),
+                    poll_redrives=poll_redrives+1
                 WHERE provider_ref=%s AND status=%s AND next_update_at IS NULL
-                    AND (poll_retry_after IS NULL OR poll_retry_after<=now())""", (subject, state))
+                    AND (poll_retry_after IS NULL OR poll_retry_after<=now()) AND poll_redrives<%s""", (subject, state, MAX_REDRIVES))
             target = "failed" if scenario == "fail" else ("dispatched" if state == "created" else "delivered")
             queue = shipping.FULFILLMENT
             payload = {"provider_ref": str(subject), "expected": state, "target": target}
