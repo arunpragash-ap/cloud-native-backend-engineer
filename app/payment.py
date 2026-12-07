@@ -40,7 +40,9 @@ async def expire(db, org, order, attempt, correlation):
         return False
     due = await (await db.execute("""SELECT 1 FROM fulfillment.reservations WHERE
         organization_id=%s AND order_id=%s AND attempt_version=%s
-        AND status='active' AND expires_at<=clock_timestamp() LIMIT 1""", (org, order, attempt))).fetchone()
+        AND status='active' AND expires_at<=clock_timestamp()
+        AND NOT EXISTS (SELECT 1 FROM fulfillment.payments p WHERE p.order_id=%s
+            AND p.organization_id=%s AND p.attempt_version=%s AND p.status='captured') LIMIT 1""", (org, order, attempt, order, org, attempt))).fetchone()
     if not due:
         return False
     await release(db, org, order, attempt, "Reservation expired", correlation)
@@ -109,32 +111,6 @@ async def verify_payment(db, org, order, attempt, correlation, retries=0):
          "pending", delay))).fetchone()
     if row and scenario in ("success", "fail", "outage"):
         await apply_result(db, org, order, row[0], scenario != "fail", correlation)
-
-
-async def schedule_due(pool):
-    async with pool.connection() as db:
-        candidates = await (await db.execute("""SELECT DISTINCT r.organization_id,r.order_id,r.attempt_version
-            FROM fulfillment.reservations r JOIN fulfillment.orders o ON o.id=r.order_id
-            WHERE r.status='active' AND r.expires_at<=clock_timestamp()
-            AND o.status='inventory_reserved' AND o.allocation_attempt=r.attempt_version
-            AND NOT EXISTS (SELECT 1 FROM fulfillment.outbox e WHERE e.kind='command'
-                AND e.organization_id=r.organization_id AND e.event_type='ExpireReservation'
-                AND e.business_key=r.order_id::text || ':' || r.attempt_version::text)
-            ORDER BY r.organization_id,r.order_id,r.attempt_version LIMIT 100""")).fetchall()
-        for org, order, attempt in candidates:
-            key = f"{order}:{attempt}"
-            await events.command(db, org, order, "ExpireReservation", key, QUEUE,
-                                 {"attempt_version": attempt}, f"expiry:{key}")
-        ready = await (await db.execute("""SELECT p.organization_id,p.order_id,p.provider_ref
-            FROM fulfillment.payments p WHERE p.ready_at<=clock_timestamp()
-            AND NOT EXISTS (SELECT 1 FROM fulfillment.outbox e WHERE e.kind='command'
-                AND e.organization_id=p.organization_id AND e.event_type='CompletePayment'
-                AND e.business_key=p.provider_ref::text)
-            ORDER BY p.ready_at,p.provider_ref LIMIT 100""")).fetchall()
-        for org, order, provider_ref in ready:
-            reference = str(provider_ref)
-            await events.command(db, org, order, "CompletePayment", reference, QUEUE,
-                                 {"provider_ref": reference}, f"payment:{reference}")
 
 
 async def delivery(pool, channel, message):

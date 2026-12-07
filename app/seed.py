@@ -65,17 +65,39 @@ async def seed_channel_orders():
         # A deterministic operator-replay sample referencing a real order event.
         source = await (await db.execute("""SELECT event_id,schema_version,payload FROM fulfillment.outbox
             WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
-        if not source:
-            return
-        event_id, schema_version, payload = source
-        body = json.dumps(dict(kind="event", event_type="OrderCreated", schema_version=schema_version,
-                               organization_id=str(org), order_id=str(order), order_version=1,
-                               business_key=None, payload=payload)).encode()
-        await db.execute("""INSERT INTO fulfillment.failed_jobs
-            (id,organization_id,consumer,message_id,body,headers,reason,retries)
-            VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3) ON CONFLICT (id) DO NOTHING""",
-            (fixture("demo-failed-audit"), org, events.AUDIT, event_id, body,
-             Jsonb({"x-correlation-id": "demo-failed-audit"})))
+        if source:
+            event_id, schema_version, payload = source
+            body = json.dumps(dict(kind="event", event_type="OrderCreated", schema_version=schema_version,
+                                   organization_id=str(org), order_id=str(order), order_version=1,
+                                   business_key=None, payload=payload)).encode()
+            await db.execute("""INSERT INTO fulfillment.failed_jobs
+                (id,organization_id,consumer,message_id,body,headers,reason,retries)
+                VALUES (%s,%s,%s,%s,%s,%s,'retry_exhausted',3) ON CONFLICT (id) DO NOTHING""",
+                (fixture("demo-failed-audit"), org, events.AUDIT, event_id, body,
+                 Jsonb({"x-correlation-id": "demo-failed-audit"})))
+
+        # Create a late capture with a pending refund and simulate loss of its first delivery.
+        name = "demo-reconciliation-refund"
+        timeout_order = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                   payment_scenario="timeout", shipping_scenario="timeout",
+                                   lines=[{"sku_id": fixture("north-sku-16"), "quantity": 1,
+                                           "unit_price_minor": 1250}])
+        order, replay = await ingest(db, org, "storefront", timeout_order, name, name)
+        if not replay:
+            event_id, = await (await db.execute("""SELECT event_id FROM fulfillment.outbox
+                WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
+            await reservation.reserve(db, org, order, event_id, 1, {"channel": "storefront"}, name)
+            await payment.verify_payment(db, org, order, 1, name)
+            reference, = await (await db.execute("""SELECT provider_ref FROM fulfillment.payments
+                WHERE order_id=%s""", (order,))).fetchone()
+            await db.execute("UPDATE fulfillment.reservations SET expires_at=now() WHERE order_id=%s", (order,))
+            await payment.expire(db, org, order, 1, name)
+            await payment.apply_result(db, org, order, reference, True, name)
+            await db.execute("""DELETE FROM fulfillment.outbox WHERE organization_id=%s
+                AND event_type='RefundPayment' AND business_key=%s""", (org, str(reference)))
+            await db.execute("UPDATE fulfillment.refund_operations SET reconcile_after=now() WHERE provider_ref=%s",
+                             (reference,))
+            await db.execute("UPDATE fulfillment.scheduled_jobs SET next_run_at=now() WHERE job_type='ReconciliationSweep'")
 
 
 def main():

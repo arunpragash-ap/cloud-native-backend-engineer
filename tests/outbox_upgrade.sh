@@ -105,3 +105,12 @@ IF (SELECT count(*) FROM fulfillment.outbox WHERE event_type='PaymentRefunded'
 THEN RAISE EXCEPTION 'bad outbox failure recovery backfill'; END IF;
 END $$;
 SQL
+sql < db/017_scheduling.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.scheduled_jobs WHERE next_run_at IS NOT NULL) <> 2
+   OR (SELECT count(*) FROM fulfillment.payments WHERE NOT completion_enqueued) <> 1
+   OR (SELECT count(*) FROM fulfillment.shipments WHERE created_at IS NOT NULL) <> 1
+THEN RAISE EXCEPTION 'bad scheduler migration'; END IF;
+END $$;
+SQL

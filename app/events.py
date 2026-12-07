@@ -4,7 +4,6 @@ import base64
 import json
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 import aio_pika
@@ -328,22 +327,3 @@ async def audit_delivery(pool, channel, message):
         await redirect(channel, message, f"{AUDIT}.defer.{STEPS[count]}", headers)
 
     await delivery_attempt(channel, message, AUDIT, "invalid_event", handle)
-
-
-async def schedule_retention(pool):
-    day = datetime.now(timezone.utc).date().isoformat()
-    async with pool.connection() as db:
-        await command(db, None, None, "OutboxRetention", day, MAINTENANCE, {}, f"retention-{day}")
-
-
-async def maintain(pool, channel, message):
-    async def handle():
-        with message_input():
-            event = json.loads(message.body)
-            if (event["kind"], event["event_type"], event["organization_id"]) != ("command", "OutboxRetention", None):
-                raise ValueError("Unsupported maintenance command")
-        async with pool.connection() as db:
-            await db.execute("""DELETE FROM fulfillment.outbox
-                WHERE published_at < now()-interval '7 days' AND lease_token IS NULL""")
-
-    await delivery_attempt(channel, message, MAINTENANCE, "unsupported_command", handle)

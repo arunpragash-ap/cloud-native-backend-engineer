@@ -15,7 +15,7 @@ docker compose down
 
 The smoke check sends a correlated HTTP request through the API middleware in a test process. The live worker commits its receipt in PostgreSQL before acknowledging the RabbitMQ delivery. Match the printed correlation ID to the worker log. API docs are available at `/docs` on the selected host port. Each background service serves an internal health check on port 9100.
 
-The bootstrap script provisions separate migration and runtime roles when the database volume is first initialized. The migration job applies numbered SQL files in a transaction before application startup. The publisher forwards committed outbox rows. The scheduler posts a daily retention command. See the [architecture](docs/architecture.md).
+The bootstrap script provisions separate migration and runtime roles when the database volume is first initialized. The migration job applies numbered SQL files in a transaction before application startup. The publisher forwards committed outbox rows. Schedulers claim due work from PostgreSQL. See the [architecture](docs/architecture.md).
 
 ## Demo authentication
 
@@ -132,3 +132,12 @@ docker compose exec -T api python -m app.webhooks sign shipping \
 Warehouse managers can dispatch only shipments from their assigned warehouses. Organization and super admins can cancel eligible orders with `POST /organizations/{org_id}/orders/{order_id}/cancel`. Dispatch and cancellation serialize on the order. Undispatched legs release committed holds and void labels on cancellation or permanent failure. Dispatched legs retain their physical stock deduction. Once all remaining legs finish, order details report partial delivery or failure and the applicable refund.
 
 A paid order whose warehouse goes offline before dispatch can move to a new allocation with committed holds and no expiry. The original capture remains linked to the order. Refund operations progress from pending to refunded, and a worker restart reconciles against the fake provider's stable capture reference. The `demo-partial-001` fixture creates a partially fulfilled order with an asynchronous refund.
+
+
+## Scheduled jobs
+
+The scheduler checks for expired unpaid holds, delayed payment results and due shipment status updates every second. It queues each occurrence in the same transaction as its claim using `FOR UPDATE SKIP LOCKED`, so a scheduler that dies mid-claim leaves the work available for another replica. Run two schedulers locally with `docker compose up -d --scale scheduler=2 scheduler`.
+
+A sweep runs every minute. It resends refunds pending for two minutes using the original provider reference, settles failed shipment legs, and rechecks processing orders with an offline warehouse and an undispatched shipment at least a minute old. An eligible paid order is reallocated using committed holds, or compensated if no replacement can fill it. The `demo-reconciliation-refund` fixture simulates a missing refund delivery and is refunded by the sweep.
+
+The sweep compares stock movement deltas with inventory balances in one PostgreSQL snapshot. Differences appear in structured `inventory_reconciliation_drift` logs and in `fulfillment.inventory_reconciliation_findings`. The sweep leaves the ledger and balances untouched. Daily retention removes only confirmed outbox rows older than seven days. Consumer and webhook receipts are kept indefinitely in this demo, so replay within the seven-day window still deduplicates and the audit consumer can follow older orders.

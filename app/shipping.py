@@ -53,6 +53,38 @@ async def consume_stock(db, org, order, attempt, warehouse, correlation):
     FROM changed""", (org, order, attempt, warehouse, correlation))
 
 
+async def created_sites(db, org, order, attempt):
+    # Serialize eligibility with warehouse status changes before touching inventory.
+    return await (await db.execute("""SELECT s.provider_ref,w.id,w.status FROM fulfillment.warehouses w
+        JOIN fulfillment.shipments s ON (s.organization_id,s.warehouse_id)=(w.organization_id,w.id)
+        WHERE s.organization_id=%s AND s.order_id=%s AND s.attempt_version=%s
+            AND s.status='created' ORDER BY w.id FOR SHARE OF w""", (org, order, attempt))).fetchall()
+
+
+async def replace_allocation(db, org, order, attempt, correlation):
+    state = await compensation.lock_order(db, org, order)
+    if await compensation.replace_offline_allocation(db, org, order, state, correlation):
+        await create_shipments(db, org, order, attempt + 1, correlation)
+        return True
+    return False
+
+
+async def reconcile_order(db, org, order, attempt, correlation):
+    state = await lock_order(db, org, order)
+    if not state or state[0] not in ("processing", "shipped") or state[1] != attempt:
+        return
+    failed = await (await db.execute("""SELECT 1 FROM fulfillment.shipments
+        WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status='failed' LIMIT 1""",
+        (org, order, attempt))).fetchone()
+    if failed:
+        await compensation.on_shipment_failure(db, org, order, attempt, correlation)
+    elif state[0] == "processing":
+        sites = await created_sites(db, org, order, attempt)
+        offline = [ref for ref, _, status in sites if status == "offline"]
+        if offline and not await replace_allocation(db, org, order, attempt, correlation):
+            await apply_update(db, org, order, offline[0], "failed", correlation, expected="created")
+
+
 async def apply_update(db, org, order, reference, target, correlation, *, expected=None):
     state = await lock_order(db, org, order)
     if not state or state[0] not in ("processing", "shipped"):
@@ -66,16 +98,10 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
         return False
     payload = {"provider_ref": str(reference), "warehouse_id": str(warehouse), "attempt_version": attempt}
     if status == "created" and target in ("dispatched", "delivered"):
-        # Lock warehouse state before inventory so dispatch and status changes are serialized.
-        sites = await (await db.execute("""SELECT w.id,w.status FROM fulfillment.warehouses w
-            JOIN fulfillment.shipments s ON (s.organization_id,s.warehouse_id)=(w.organization_id,w.id)
-            WHERE s.organization_id=%s AND s.order_id=%s AND s.attempt_version=%s
-              AND s.status='created' ORDER BY w.id FOR SHARE OF w""", (org, order, attempt))).fetchall()
-        offline = [site for site, availability in sites if availability != "active"]
+        sites = await created_sites(db, org, order, attempt)
+        offline = [site for _, site, availability in sites if availability != "active"]
         if state[0] == "processing" and offline:
-            details = await compensation.lock_order(db, org, order)
-            if await compensation.replace_offline_allocation(db, org, order, details, correlation):
-                await create_shipments(db, org, order, attempt + 1, correlation)
+            if await replace_allocation(db, org, order, attempt, correlation):
                 return "reallocated"
             target = "failed"
         elif warehouse in offline:
@@ -105,22 +131,6 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
     return target
 
 
-async def schedule_due(pool):
-    async with pool.connection() as db:
-        rows = await (await db.execute("""SELECT s.organization_id,s.order_id,s.provider_ref,s.status,o.shipping_scenario
-            FROM fulfillment.shipments s JOIN fulfillment.orders o ON o.id=s.order_id
-            WHERE s.next_update_at<=clock_timestamp() AND o.allocation_attempt=s.attempt_version
-               AND o.status IN ('processing','shipped')
-               AND NOT EXISTS (SELECT 1 FROM fulfillment.outbox e WHERE e.kind='command'
-                   AND e.organization_id=s.organization_id AND e.event_type='UpdateShipment'
-                   AND e.business_key=s.provider_ref::text || ':' || s.status)
-            ORDER BY s.next_update_at,s.provider_ref LIMIT 100""")).fetchall()
-        for org, order, ref, status, scenario in rows:
-            target = "failed" if scenario == "fail" else ("dispatched" if status == "created" else "delivered")
-            await events.command(db, org, order, "UpdateShipment", f"{ref}:{status}", FULFILLMENT,
-                                 {"provider_ref": str(ref), "expected": status, "target": target}, f"shipment:{ref}")
-
-
 async def delivery(pool, channel, message, queue):
     async def handle():
         correlation = message.headers["x-correlation-id"]
@@ -130,7 +140,8 @@ async def delivery(pool, channel, message, queue):
             routing = queue, envelope["kind"], envelope["event_type"]
             payload = envelope["payload"]
             if routing in ((FULFILLMENT, "event", "PaymentConfirmed"),
-                           (FULFILLMENT, "command", "SettleLegacyShipmentFailure")):
+                           (FULFILLMENT, "command", "SettleLegacyShipmentFailure"),
+                           (FULFILLMENT, "command", "ReconcileOrder")):
                 attempt = int(payload["attempt_version"])
             elif routing == (FULFILLMENT, "command", "UpdateShipment"):
                 reference, target, expected = UUID(payload["provider_ref"]), payload["target"], payload["expected"]
@@ -143,10 +154,8 @@ async def delivery(pool, channel, message, queue):
         async with pool.connection() as db:
             if routing == (FULFILLMENT, "event", "PaymentConfirmed"):
                 await create_shipments(db, org, order, attempt, correlation)
-            elif routing == (FULFILLMENT, "command", "SettleLegacyShipmentFailure"):
-                state = await lock_order(db, org, order)
-                if state and state[0] in ("processing", "shipped") and state[1] == attempt:
-                    await compensation.on_shipment_failure(db, org, order, attempt, correlation)
+            elif routing[2] in ("SettleLegacyShipmentFailure", "ReconcileOrder"):
+                await reconcile_order(db, org, order, attempt, correlation)
             elif routing == (FULFILLMENT, "command", "UpdateShipment"):
                 await apply_update(db, org, order, reference, target, correlation, expected=expected)
             else:

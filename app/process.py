@@ -10,7 +10,7 @@ from uuid import UUID
 import aio_pika
 
 from app.common import QUEUE, database_check, log, pool
-from app import events, failed_jobs, payment, refunds, reservation, shipping
+from app import events, failed_jobs, payment, refunds, reservation, scheduling, shipping
 from app.health import ProcessHealth
 
 
@@ -26,7 +26,6 @@ async def run(role):
     await db.open()
     broker = None
     publisher = None
-    last_retention = 0
 
     workers = set()
     subscriptions = []
@@ -90,7 +89,7 @@ async def run(role):
                             reservation.CONSUMER: partial(reservation.delivery, db, channel),
                             payment.QUEUE: partial(payment.delivery, db, channel),
                             refunds.QUEUE: partial(refunds.delivery, db, channel),
-                            events.MAINTENANCE: partial(events.maintain, db, channel),
+                            events.MAINTENANCE: partial(scheduling.maintain, db, channel),
                             events.DLQ: partial(failed_jobs.delivery, db, channel),
                         }
                         for name in (shipping.FULFILLMENT, shipping.NOTIFICATION):
@@ -105,18 +104,8 @@ async def run(role):
                         await broker.close()
                     broker = None
                     subscriptions.clear()
-            if role == "scheduler" and database_ok and time.monotonic() >= last_retention:
-                try:
-                    await events.schedule_retention(db)
-                    last_retention = time.monotonic() + 60
-                except Exception as exc:
-                    log("retention_schedule_failed", level="warning", error=type(exc).__name__)
             if role == "scheduler" and database_ok:
-                try:
-                    await payment.schedule_due(db)
-                    await shipping.schedule_due(db)
-                except Exception as exc:
-                    log("fulfillment_schedule_failed", level="warning", error=type(exc).__name__)
+                await scheduling.tick(db)
             broker_ok = None if role == "scheduler" else bool(broker and broker.connected.is_set())
             health.update(database_ok, broker_ok)
             try:

@@ -45,6 +45,13 @@ jobs:
           docker compose exec -T api python -m tests.broker_outage offline
           docker compose up -d --wait --wait-timeout 90 rabbitmq
           docker compose exec -T api python -m tests.broker_outage recover
+      - name: Verify scheduler crash recovery and reconciliation with two replicas
+        run: |
+          docker compose stop scheduler
+          docker compose exec -T api python -m tests.scheduler_recovery setup
+          docker compose up -d --wait --wait-timeout 90 --scale scheduler=2 scheduler
+          docker compose exec -T api python -m tests.scheduler_recovery verify
+          docker compose up -d --wait --wait-timeout 90 --scale scheduler=1 scheduler
       - name: Verify health during database loss and stalled event loops
         run: |
           docker compose exec -T api python -m tests.live_health healthy

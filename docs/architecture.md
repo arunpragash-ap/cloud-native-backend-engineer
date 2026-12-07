@@ -68,6 +68,8 @@ Worker failures have three delayed retries after the initial attempt. The DLQ co
 
 Publisher transport failures release the lease and pause publication until RabbitMQ and the channel are available. Four message-specific failures park the row and emit an error with its event ID. A super admin can request audited republication after repair. A parked event gates subsequent versions of its order. Other orders and commands can continue.
 
+Scheduler replicas claim order and periodic job rows with `FOR UPDATE SKIP LOCKED`. The occurrence command and the source marker or next due time commit together. Workers recheck allocation attempts and current provider state, and maintenance workers deduplicate by message ID. The reconciliation sweep queues missing refund work, repairs eligible offline allocations and records stock discrepancies from one database snapshot. Published outbox rows expire after seven days. Consumer and webhook receipts remain available for replay and audit ordering.
+
 ## Reservation and redelivery
 
 ```mermaid
