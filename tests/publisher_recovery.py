@@ -111,20 +111,26 @@ async def verify():
             assert observed.message_id not in ids.values(), "Deferral was broadcast to another subscriber"
             await observed.ack()
         # Fixed TTLs isolate a short retry from a longer retry inserted first.
-        # Use the empty compensation destination to observe both returns.
-        sink = await channel.get_queue("compensation")
+        # The actual application consumes its work queues while this test runs.
+        sink = await channel.declare_queue(f"delay-ci-{uuid4()}", durable=True)
+        await events.declare_delay_lanes(channel, sink.name)
         for lane in ("retry", "defer"):
             ids = [str(uuid4()), str(uuid4())]
             for message_id, delay in zip(ids, (4000, 1000)):
                 await channel.default_exchange.publish(
                     aio_pika.Message(b"{}", message_id=message_id),
-                    routing_key=f"compensation.{lane}.{delay}")
+                    routing_key=f"{sink.name}.{lane}.{delay}")
             for expected in reversed(ids):
                 async with asyncio.timeout(8):
                     while not (arrival := await sink.get(fail=False)):
                         await asyncio.sleep(.1)
                 assert arrival.message_id == expected
                 await arrival.ack()
+        for lane in ("retry", "defer"):
+            for delay in events.STEPS:
+                queue = await channel.get_queue(f"{sink.name}.{lane}.{delay}")
+                await queue.delete()
+        await sink.delete()
         bad_id = str(uuid4())
         await channel.default_exchange.publish(aio_pika.Message(
             json.dumps({**envelope,"order_version":6}).encode(), message_id=bad_id,

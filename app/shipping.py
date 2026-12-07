@@ -2,7 +2,7 @@
 import json
 from uuid import UUID
 
-from app import events
+from app import compensation, events
 
 FULFILLMENT = "fulfillment"
 NOTIFICATION = "notification"
@@ -62,9 +62,24 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
     if not leg or leg[2] != state[1] or (expected is not None and leg[0] != expected):
         return False
     status, warehouse, attempt = leg
-    if status in ("delivered", "failed") or status == target:
+    if status in ("delivered", "failed", "cancelled") or status == target:
         return False
     payload = {"provider_ref": str(reference), "warehouse_id": str(warehouse), "attempt_version": attempt}
+    if status == "created" and target in ("dispatched", "delivered"):
+        # Lock warehouse state before inventory so dispatch and status changes are serialized.
+        sites = await (await db.execute("""SELECT w.id,w.status FROM fulfillment.warehouses w
+            JOIN fulfillment.shipments s ON (s.organization_id,s.warehouse_id)=(w.organization_id,w.id)
+            WHERE s.organization_id=%s AND s.order_id=%s AND s.attempt_version=%s
+              AND s.status='created' ORDER BY w.id FOR SHARE OF w""", (org, order, attempt))).fetchall()
+        offline = [site for site, availability in sites if availability != "active"]
+        if state[0] == "processing" and offline:
+            details = await compensation.lock_order(db, org, order)
+            if await compensation.replace_offline_allocation(db, org, order, details, correlation):
+                await create_shipments(db, org, order, attempt + 1, correlation)
+                return "reallocated"
+            target = "failed"
+        elif warehouse in offline:
+            target = "failed"
     if status == "created" and target in ("dispatched", "delivered"):
         await consume_stock(db, org, order, attempt, warehouse, correlation)
         delay = {"success": 2, "delay": 5, "outage": 5}.get(state[2])
@@ -83,7 +98,11 @@ async def apply_update(db, org, order, reference, target, correlation, *, expect
                 await db.execute("UPDATE fulfillment.orders SET status='delivered' WHERE id=%s", (order,))
         await events.append_event(db, org, order, "ShipmentDelivered" if target == "delivered" else "ShipmentFailed",
                                   payload, correlation)
-    return True
+        if target == "failed":
+            await compensation.on_shipment_failure(db, org, order, attempt, correlation)
+        else:
+            await compensation.settle_failed_shipments(db, org, order, correlation)
+    return target
 
 
 async def schedule_due(pool):
@@ -114,6 +133,11 @@ async def delivery(pool, channel, message, queue):
             async with pool.connection() as db:
                 if queue == FULFILLMENT and (kind, name) == ("event", "PaymentConfirmed"):
                     await create_shipments(db, org, order, int(payload["attempt_version"]), correlation)
+                elif queue == FULFILLMENT and (kind, name) == ("command", "SettleLegacyShipmentFailure"):
+                    state = await lock_order(db, org, order)
+                    attempt = int(payload["attempt_version"])
+                    if state and state[0] in ("processing", "shipped") and state[1] == attempt:
+                        await compensation.on_shipment_failure(db, org, order, attempt, correlation)
                 elif queue == FULFILLMENT and (kind, name) == ("command", "UpdateShipment"):
                     if payload["target"] not in ("dispatched", "delivered", "failed"):
                         raise ValueError("Invalid shipment status")

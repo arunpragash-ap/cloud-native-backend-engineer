@@ -13,7 +13,7 @@ from psycopg_pool import PoolTimeout
 import aio_pika
 
 from app.common import QUEUE, correlation_id, database_check, log, pool
-from app import events, payment, reservation, shipping
+from app import events, payment, refunds, reservation, shipping
 from app.health import ProcessHealth
 
 
@@ -91,6 +91,8 @@ async def run(role):
                         for name in (shipping.FULFILLMENT, shipping.NOTIFICATION):
                             destination = await channel.get_queue(name)
                             await destination.consume(partial(shipping.delivery, db, channel, queue=name))
+                        compensation_queue = await channel.get_queue(refunds.QUEUE)
+                        await compensation_queue.consume(partial(refunds.delivery, db, channel))
                         maintenance = await channel.get_queue(events.MAINTENANCE)
                         await maintenance.consume(partial(events.maintain, db, channel))
                 except Exception as exc:

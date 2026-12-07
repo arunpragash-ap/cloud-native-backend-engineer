@@ -11,7 +11,7 @@ from redis.asyncio import Redis
 from anyio import CapacityLimiter
 
 from app.signing import KeyRing
-from app import webhooks
+from app import compensation, webhooks
 from app.orders import router as order_router
 from app.inventory import router as inventory_router
 from app.auth import LOGIN_LIMIT, router
@@ -39,6 +39,7 @@ app.include_router(router)
 app.include_router(inventory_router)
 app.include_router(order_router)
 app.include_router(webhooks.router)
+app.include_router(compensation.router)
 
 
 @app.middleware("http")

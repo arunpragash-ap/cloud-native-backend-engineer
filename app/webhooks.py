@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import os
+import argparse
+import shlex
 import time
 from pathlib import Path
 from typing import Literal
@@ -11,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app import payment, shipping
-from app.auth import Action, Principal, require, tenant
+from app.auth import Action, Principal, require, tenant, warehouse_access
 from app.common import correlation_id
 from app.signing import WEBHOOK_PATH
 
@@ -92,10 +94,30 @@ async def dispatch(org_id: UUID, order_id: UUID, provider_ref: UUID, request: Re
                    actor: Principal = Depends(require(Action.SHIPMENT_DISPATCH))):
     tenant(actor, org_id)
     async with request.app.state.db.connection() as db:
-        row = await (await db.execute("""SELECT 1 FROM fulfillment.shipments
+        row = await (await db.execute("""SELECT warehouse_id FROM fulfillment.shipments
             WHERE organization_id=%s AND order_id=%s AND provider_ref=%s""", (org_id, order_id, provider_ref))).fetchone()
         if not row:
             raise HTTPException(404, "Shipment unavailable")
-        if not await shipping.apply_update(db, org_id, order_id, provider_ref, "dispatched", correlation_id.get()):
+        await warehouse_access(db, actor, org_id, row[0])
+        result = await shipping.apply_update(db, org_id, order_id, provider_ref, "dispatched", correlation_id.get())
+        if not result:
             raise HTTPException(409, "Shipment is no longer eligible for dispatch")
-    return {"status": "dispatched"}
+    return {"status": result}
+
+def sign_command():
+    parser = argparse.ArgumentParser(description="Sign a local demo webhook and print a curl command.")
+    parser.add_argument("command", choices=["sign"])
+    parser.add_argument("provider", choices=["payment", "shipping"])
+    parser.add_argument("body")
+    parser.add_argument("--base-url", default="http://localhost:8000")
+    args = parser.parse_args()
+    Update.model_validate_json(args.body)
+    timestamp = str(int(time.time()))
+    signed = signature(load_secret(), args.provider, timestamp, args.body.encode())
+    print(shlex.join(["curl", "-sS", "-X", "POST", args.base_url.rstrip("/") + "/webhooks/" + args.provider,
+                      "-H", "Content-Type: application/json", "-H", "X-Webhook-Timestamp: " + timestamp,
+                      "-H", "X-Webhook-Signature: " + signed, "--data-binary", args.body]))
+
+
+if __name__ == "__main__":
+    sign_command()

@@ -7,6 +7,7 @@ from uuid import NAMESPACE_DNS, uuid5
 import psycopg
 from argon2 import PasswordHasher
 
+from app import payment, reservation, shipping
 from app.orders import Submission, ingest
 
 
@@ -41,6 +42,23 @@ async def seed_channel_orders():
                                   shipping_scenario=scenario, lines=[{"sku_id": fixture("north-sku-7"),
                                                                      "quantity": 1, "unit_price_minor": 1250}])
             await ingest(db, fixture("north"), "storefront", shipment, name, name)
+        # Use the real handlers to create deterministic split-failure history, even before workers run.
+        org = fixture("north")
+        name = "demo-partial-001"
+        order_body = Submission(external_order_id=name, delivery_region="central", currency="USD",
+                                shipping_scenario="timeout", lines=[{"sku_id": fixture("north-partial-sku"),
+                                                                    "quantity": 4, "unit_price_minor": 1250}])
+        order, replay = await ingest(db, org, "storefront", order_body, name, name)
+        if not replay:
+            event_id, = await (await db.execute("""SELECT event_id FROM fulfillment.outbox
+                WHERE order_id=%s AND event_type='OrderCreated'""", (order,))).fetchone()
+            await reservation.reserve(db, org, order, event_id, 1, {"channel": "storefront"}, name)
+            await payment.verify_payment(db, org, order, 1, name)
+            await shipping.create_shipments(db, org, order, 1, name)
+            delivered, failed = await (await db.execute("""SELECT provider_ref FROM fulfillment.shipments
+                WHERE order_id=%s ORDER BY warehouse_id""", (order,))).fetchall()
+            await shipping.apply_update(db, org, order, delivered[0], "delivered", name)
+            await shipping.apply_update(db, org, order, failed[0], "failed", name)
 
 def main():
     hasher = PasswordHasher()
@@ -75,18 +93,19 @@ def main():
                         (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
                         SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
                                (org_id, warehouse_id, sku_id, 10 + slot + index))
-        north, split_sku = fixture("north"), fixture("north-split-sku")
-        db.execute("""INSERT INTO fulfillment.skus (organization_id,id,product_id,code)
-            VALUES (%s,%s,%s,'DEMO-SPLIT') ON CONFLICT DO NOTHING""",
-                   (north, split_sku, fixture("north-product-0")))
-        for warehouse in ("north-a", "north-b"):
-            db.execute("""WITH opened AS (
-                INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
-                VALUES (%s,%s,%s,2) ON CONFLICT DO NOTHING RETURNING *
-            ) INSERT INTO fulfillment.stock_movements
-                (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
-                SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
-                       (north, fixture(warehouse), split_sku))
+        for case in ("split", "partial"):
+            north, split_sku = fixture("north"), fixture(f"north-{case}-sku")
+            db.execute("""INSERT INTO fulfillment.skus (organization_id,id,product_id,code)
+                VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                       (north, split_sku, fixture("north-product-0"), "DEMO-" + case.upper()))
+            for warehouse in ("north-a", "north-b"):
+                db.execute("""WITH opened AS (
+                    INSERT INTO fulfillment.inventory (organization_id,warehouse_id,sku_id,on_hand)
+                    VALUES (%s,%s,%s,2) ON CONFLICT DO NOTHING RETURNING *
+                ) INSERT INTO fulfillment.stock_movements
+                    (organization_id,warehouse_id,sku_id,on_hand_delta,reason,on_hand_after,reserved_after)
+                    SELECT organization_id,warehouse_id,sku_id,on_hand,'Opening stock',on_hand,reserved FROM opened""",
+                           (north, fixture(warehouse), split_sku))
         for user, role, org in (("super", "super_admin", None), ("admin", "organization_admin", "north"),
                                 ("manager", "warehouse_manager", "north"),
                                 ("south-admin", "organization_admin", "south"),

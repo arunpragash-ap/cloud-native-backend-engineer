@@ -31,6 +31,8 @@ jobs:
           docker compose stop worker
           docker compose exec -T api python -m tests.reservation_recovery
           docker compose up -d --wait --wait-timeout 90 worker
+      - name: Verify refund recovery after the provider commits
+        run: docker compose exec -T api python -m tests.refund_recovery
       - name: Verify health during database loss and stalled event loops
         run: |
           docker compose exec -T api python -m tests.live_health healthy

@@ -21,6 +21,10 @@ ROUTES = {
     "InventoryReserved": ("inventory.reserved", "payment"),
     "ReservationExpired": ("reservation.expired", AUDIT),
     "PaymentDeclined": ("payment.declined", AUDIT),
+    "PaymentRefunded": ("payment.refunded", AUDIT),
+    "OrderReallocated": ("order.reallocated", AUDIT),
+    "OrderFulfillmentFailed": ("order.fulfillment_failed", AUDIT),
+    "OrderPartiallyFulfilled": ("order.partially_fulfilled", AUDIT),
     "PaymentConfirmed": ("payment.confirmed", "fulfillment"),
     "ShipmentDispatched": ("shipment.dispatched", AUDIT),
     "ShipmentDelivered": ("shipment.delivered", AUDIT),
@@ -43,13 +47,17 @@ async def topology(channel):
     await channel.declare_queue(MAINTENANCE, durable=True)
     await channel.declare_queue(DLQ, durable=True)
     for target in sorted(TARGETS):
-        for lane in ("retry", "defer"):
-            for ttl in STEPS:
-                await channel.declare_queue(f"{target}.{lane}.{ttl}", durable=True, arguments={
-                    "x-queue-type": "quorum", "x-overflow": "reject-publish",
-                    "x-dead-letter-strategy": "at-least-once", "x-message-ttl": ttl, "x-dead-letter-exchange": "",
-                    "x-dead-letter-routing-key": target,
-                })
+        await declare_delay_lanes(channel, target)
+
+
+async def declare_delay_lanes(channel, target):
+    for lane in ("retry", "defer"):
+        for ttl in STEPS:
+            await channel.declare_queue(f"{target}.{lane}.{ttl}", durable=True, arguments={
+                "x-queue-type": "quorum", "x-overflow": "reject-publish",
+                "x-dead-letter-strategy": "at-least-once", "x-message-ttl": ttl, "x-dead-letter-exchange": "",
+                "x-dead-letter-routing-key": target,
+            })
 
 
 async def append_event(db, org, order, event_type, payload, correlation, schema=1):

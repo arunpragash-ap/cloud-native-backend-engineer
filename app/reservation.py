@@ -17,6 +17,30 @@ class AllocationMismatch(Exception):
     pass
 
 
+async def record_legs(db, org_id, order_id, attempt, legs, amounts, correlation, *, ttl_seconds=None, after_leg=None):
+    status = "committed" if ttl_seconds is None else "active"
+    for (warehouse_id, lines), amount in zip(legs, amounts, strict=True):
+        await db.execute("""INSERT INTO fulfillment.allocation_legs
+            (organization_id,order_id,attempt_version,warehouse_id,amount_minor)
+            VALUES (%s,%s,%s,%s,%s)""", (org_id, order_id, attempt, warehouse_id, amount))
+        for sku_id, quantity in lines.items():
+            await db.execute("""WITH hold AS (
+                INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,attempt_version,status,expires_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+make_interval(secs => %s)) RETURNING *
+            ), changed AS (
+                UPDATE fulfillment.inventory i SET reserved=i.reserved+h.quantity FROM hold h
+                WHERE (i.organization_id,i.warehouse_id,i.sku_id)=(h.organization_id,h.warehouse_id,h.sku_id)
+                RETURNING i.on_hand,i.reserved,h.*
+            )
+            INSERT INTO fulfillment.stock_movements (
+                organization_id,warehouse_id,sku_id,on_hand_delta,reserved_delta,reason,
+                on_hand_after,reserved_after,correlation_id,reservation_id
+            ) SELECT organization_id,warehouse_id,sku_id,0,quantity,'Order reservation',on_hand,reserved,%s,id
+            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, attempt, status, ttl_seconds, correlation))
+        if after_leg:
+            await after_leg()
+
+
 async def reserve(db, org_id, order_id, event_id, version, payload, correlation, before_transition=None, after_leg=None,
                   event_type="OrderCreated"):
     order = await (await db.execute("""SELECT status,version,delivery_region,total_minor,hold_ttl_seconds,allocation_attempt FROM fulfillment.orders
@@ -41,26 +65,8 @@ async def reserve(db, org_id, order_id, event_id, version, payload, correlation,
     if legs and sum(amounts) != order[3]:
         raise AllocationMismatch("Allocation amounts do not reconcile to order total")
     attempt = (order[5] or 0) + 1
-    for (warehouse_id, lines), amount in zip(legs, amounts, strict=True):
-        await db.execute("""INSERT INTO fulfillment.allocation_legs
-            (organization_id,order_id,attempt_version,warehouse_id,amount_minor)
-            VALUES (%s,%s,%s,%s,%s)""", (org_id, order_id, attempt, warehouse_id, amount))
-        for sku_id, quantity in lines.items():
-            await db.execute("""WITH hold AS (
-                INSERT INTO fulfillment.reservations (organization_id,order_id,warehouse_id,sku_id,quantity,attempt_version,expires_at)
-                VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+make_interval(secs => %s)) RETURNING *
-            ), changed AS (
-                UPDATE fulfillment.inventory i SET reserved=i.reserved+h.quantity FROM hold h
-                WHERE (i.organization_id,i.warehouse_id,i.sku_id)=(h.organization_id,h.warehouse_id,h.sku_id)
-                RETURNING i.on_hand,i.reserved,h.*
-            )
-            INSERT INTO fulfillment.stock_movements (
-                organization_id,warehouse_id,sku_id,on_hand_delta,reserved_delta,reason,
-                on_hand_after,reserved_after,correlation_id,reservation_id
-            ) SELECT organization_id,warehouse_id,sku_id,0,quantity,'Order reservation',on_hand,reserved,%s,id
-            FROM changed""", (org_id, order_id, warehouse_id, sku_id, quantity, attempt, order[4], correlation))
-        if after_leg:
-            await after_leg()
+    await record_legs(db, org_id, order_id, attempt, legs, amounts, correlation,
+                      ttl_seconds=order[4], after_leg=after_leg)
     if legs:
         if before_transition:
             await before_transition()

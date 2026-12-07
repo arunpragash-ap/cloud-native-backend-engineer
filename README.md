@@ -110,6 +110,17 @@ Payment and expiry lock the same order and check its persisted allocation attemp
 
 Payment confirmation creates one shipment per allocated warehouse. The first dispatch marks the order shipped and consumes stock for that leg. The order reaches delivered after every leg reports delivery. Shipment creation writes one simulated notification per leg. Order details show each leg's provider reference and current status. The demo seed includes automatically delivered and waiting shipments. The delay fixture stays in flight for five seconds after dispatch. Dispatch a timeout leg manually to keep it in flight until a signed delivery callback arrives.
 
-The Compose demo enables `DEMO_SHIPPING_SCENARIOS`. The fake provider supports immediate success, decline before dispatch (`fail`), delayed dispatch and delivery (`delay`), no response (`timeout`), and recovery from a transient outage (`outage`). Failed legs are recorded for Task 10 compensation. Admins can dispatch eligible legs through the authenticated order endpoint.
+The Compose demo enables `DEMO_SHIPPING_SCENARIOS`. The fake provider supports immediate success, decline before dispatch (`fail`), delayed dispatch and delivery (`delay`), no response (`timeout`), and recovery from a transient outage (`outage`). Permanent leg failures trigger compensation. Authorized warehouse operators and admins can dispatch eligible legs through the authenticated order endpoint.
 
 Callback endpoints `POST /webhooks/payment` and `POST /webhooks/shipping` use `X-Webhook-Timestamp` and `X-Webhook-Signature`. The timestamp is Unix seconds and must be within five minutes of server time. The signature is HMAC-SHA256 of the timestamp, a dot, and the raw request body using the corresponding provider key. The JSON body carries `event_id`, `provider_ref`, and `status`, with optional `org_id`. The server derives separate provider keys from the deployment's random webhook signing key. For deployments outside Compose, inject a hex-encoded key of at least 32 bytes as `WEBHOOK_SIGNING_KEY` or generate the signing volume with `python -m app.signing`. Duplicate event IDs return a replay response, and contradictory reuse returns 409.
+
+Sign a demo callback inside the API container. The command prints a ready-to-run curl request without printing the signing key. Replace the UUIDs with a fresh event ID and the shipment's provider reference. Use `--base-url` if Compose exposes the API on a different port.
+
+```bash
+docker compose exec -T api python -m app.webhooks sign shipping \
+  '{"event_id":"00000000-0000-4000-8000-000000000001","provider_ref":"00000000-0000-4000-8000-000000000002","status":"delivered"}'
+```
+
+Warehouse managers can dispatch only shipments from their assigned warehouses. Organization and super admins can cancel eligible orders with `POST /organizations/{org_id}/orders/{order_id}/cancel`. Dispatch and cancellation serialize on the order. Undispatched legs release committed holds and void labels on cancellation or permanent failure. Dispatched legs retain their physical stock deduction. Once all remaining legs finish, order details report partial delivery or failure and the applicable refund.
+
+A paid order whose warehouse goes offline before dispatch can move to a new allocation with committed holds and no expiry. The original capture remains linked to the order. Refund operations progress from pending to refunded, and a worker restart reconciles against the fake provider's stable capture reference. The `demo-partial-001` fixture creates a partially fulfilled order with an asynchronous refund.

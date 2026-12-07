@@ -91,6 +91,10 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
                 async with self.db.transaction():
                     await payment.apply_result(self.db, self.org, order, ref, True, "replayed-capture")
                 if expiry_first:
+                    async with asyncio.timeout(8):
+                        while not await (await self.db.execute("""SELECT 1 FROM fulfillment.refund_operations
+                            WHERE order_id=%s AND status='refunded'""", (order,))).fetchone():
+                            await asyncio.sleep(.1)
                     await self.assert_state(order, "cancelled", "released", 1, 0, 1)
                 else:
                     await self.assert_state(order, "payment_confirmed", "committed", 0, 1, 0)

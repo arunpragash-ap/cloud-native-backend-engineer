@@ -2,7 +2,7 @@
 import json
 from uuid import UUID
 
-from app import events
+from app import events, refunds
 
 QUEUE = "payment"
 
@@ -12,15 +12,16 @@ async def lock_order(db, org, order):
         FROM fulfillment.orders WHERE organization_id=%s AND id=%s FOR UPDATE""", (org, order))).fetchone()
 
 
-async def release(db, org, order, attempt, reason, correlation):
+async def release(db, org, order, attempt, reason, correlation, *, include_committed=False):
+    statuses = ["active", "committed"] if include_committed else ["active"]
     # Match the inventory lock order used by allocation before changing stock.
     await db.execute("""SELECT i.sku_id FROM fulfillment.inventory i JOIN fulfillment.reservations r
         USING (organization_id,warehouse_id,sku_id)
-        WHERE r.organization_id=%s AND r.order_id=%s AND r.attempt_version=%s AND r.status='active'
-        ORDER BY i.warehouse_id,i.sku_id FOR UPDATE OF i""", (org, order, attempt))
+        WHERE r.organization_id=%s AND r.order_id=%s AND r.attempt_version=%s AND r.status=ANY(%s)
+        ORDER BY i.warehouse_id,i.sku_id FOR UPDATE OF i""", (org, order, attempt, statuses))
     await db.execute("""WITH released AS (
         UPDATE fulfillment.reservations SET status='released',expires_at=NULL
-        WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status='active' RETURNING *
+        WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status=ANY(%s) RETURNING *
     ), changed AS (
         UPDATE fulfillment.inventory i SET reserved=i.reserved-r.quantity FROM released r
         WHERE (i.organization_id,i.warehouse_id,i.sku_id)=(r.organization_id,r.warehouse_id,r.sku_id)
@@ -30,7 +31,7 @@ async def release(db, org, order, attempt, reason, correlation):
         (organization_id,warehouse_id,sku_id,on_hand_delta,reserved_delta,reason,
          on_hand_after,reserved_after,correlation_id,reservation_id)
     SELECT organization_id,warehouse_id,sku_id,0,-quantity,%s,on_hand,reserved,%s,id FROM changed""",
-        (org, order, attempt, reason, correlation))
+        (org, order, attempt, statuses, reason, correlation))
 
 
 async def expire(db, org, order, attempt, correlation):
@@ -66,9 +67,7 @@ async def apply_result(db, org, order, provider_ref, captured, correlation):
     await db.execute("UPDATE fulfillment.payments SET status=%s,ready_at=NULL WHERE provider_ref=%s",
                      ("captured" if captured else "declined", provider_ref))
     if captured and not current:
-        # The fake provider's refund ledger is the durable idempotency boundary.
-        await db.execute("""INSERT INTO fulfillment.payment_refunds (provider_ref,amount_minor)
-            VALUES (%s,%s) ON CONFLICT DO NOTHING""", (provider_ref, amount))
+        await refunds.request(db, org, order, provider_ref, amount, "late_capture", correlation)
         return
     if not current:
         return
@@ -76,7 +75,8 @@ async def apply_result(db, org, order, provider_ref, captured, correlation):
         await db.execute("""UPDATE fulfillment.reservations SET status='committed',expires_at=NULL
             WHERE organization_id=%s AND order_id=%s AND attempt_version=%s AND status='active'""",
             (org, order, attempt))
-        await db.execute("UPDATE fulfillment.orders SET status='payment_confirmed' WHERE id=%s", (order,))
+        await db.execute("""UPDATE fulfillment.orders SET status='payment_confirmed',confirmed_payment_ref=%s
+            WHERE id=%s""", (provider_ref, order))
         await events.append_event(db, org, order, "PaymentConfirmed",
                                   {"provider_ref": str(provider_ref), "amount_minor": amount,
                                    "currency": state[3], "attempt_version": attempt}, correlation)

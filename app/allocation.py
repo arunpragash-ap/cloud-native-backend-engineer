@@ -34,7 +34,7 @@ def plan(warehouses, demand, stock, allow_split, max_legs):
     return []
 
 
-async def plan_order(db, org, region, order_id):
+async def plan_order(db, org, region, order_id, *, reclaim_attempt=None):
     rules = await (await db.execute("""SELECT allow_split,max_legs,region_fallback
         FROM fulfillment.organizations WHERE id=%s FOR SHARE""", (org,))).fetchone()
     allow_split, max_legs, fallback = rules
@@ -52,11 +52,14 @@ async def plan_order(db, org, region, order_id):
     if not eligible:
         region_known = any(row[3] for row in rows)
         return [], prices, "no_active_warehouse" if region_known or fallback else "unsupported_region"
-    locked = await (await db.execute("""SELECT i.warehouse_id,i.sku_id,i.available
+    locked = await (await db.execute("""SELECT i.warehouse_id,i.sku_id,i.available+coalesce(r.quantity,0)
         FROM fulfillment.inventory i JOIN fulfillment.order_lines l
           ON l.organization_id=i.organization_id AND l.sku_id=i.sku_id
-        WHERE i.organization_id=%s AND i.warehouse_id=ANY(%s) AND l.order_id=%s
-        ORDER BY i.warehouse_id,i.sku_id FOR UPDATE OF i""", (org, eligible, order_id))).fetchall()
+        LEFT JOIN fulfillment.reservations r
+          ON (r.organization_id,r.warehouse_id,r.sku_id)=(i.organization_id,i.warehouse_id,i.sku_id)
+          AND r.order_id=l.order_id AND r.attempt_version=%s AND r.status='committed'
+        WHERE i.organization_id=%s AND (i.warehouse_id=ANY(%s) OR r.id IS NOT NULL) AND l.order_id=%s
+        ORDER BY i.warehouse_id,i.sku_id FOR UPDATE OF i""", (reclaim_attempt, org, eligible, order_id))).fetchall()
     demand = {sku: qty for sku, qty, _ in lines}
     stock = {(warehouse, sku): available for warehouse, sku, available in locked}
     legs = plan(regional, demand, stock, allow_split, max_legs) if demand else []

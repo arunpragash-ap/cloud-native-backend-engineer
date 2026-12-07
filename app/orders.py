@@ -116,4 +116,8 @@ async def detail(org_id: UUID, order_id: UUID, request: Request, actor: Principa
             legs = await cur.fetchall()
             await cur.execute("""SELECT provider_ref,warehouse_id,attempt_version,status FROM fulfillment.shipments
                 WHERE organization_id=%s AND order_id=%s ORDER BY attempt_version,warehouse_id""", (org_id, order_id))
-            return {**order, "lines": lines, "allocation_legs": legs, "shipments": await cur.fetchall()}
+            shipments = await cur.fetchall()
+            await cur.execute("""SELECT provider_ref,amount_minor,reason,status FROM fulfillment.refund_operations
+                WHERE organization_id=%s AND order_id=%s ORDER BY created_at,provider_ref""", (org_id, order_id))
+            return {**order, "lines": lines, "allocation_legs": legs, "shipments": shipments,
+                    "refunds": await cur.fetchall()}

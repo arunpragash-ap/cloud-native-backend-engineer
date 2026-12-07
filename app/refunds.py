@@ -1,0 +1,62 @@
+"""Persist refund intent and reconcile a fake provider call by its stable capture reference."""
+import json
+from uuid import UUID
+
+from app import events
+
+QUEUE = "compensation"
+
+
+async def request(db, org, order, reference, amount, reason, correlation):
+    inserted = await db.execute("""INSERT INTO fulfillment.refund_operations
+        (provider_ref,organization_id,order_id,amount_minor,reason,status)
+        VALUES (%s,%s,%s,%s,%s,'pending') ON CONFLICT DO NOTHING""",
+        (reference, org, order, amount, reason))
+    if inserted.rowcount:
+        await events.command(db, org, order, "RefundPayment", str(reference), QUEUE,
+                             {"provider_ref": str(reference)}, correlation)
+
+
+async def execute(pool, org, order, reference, correlation, after_provider=None):
+    # The simulated provider's ledger commits separately from the application outcome.
+    async with pool.connection() as db:
+        op = await (await db.execute("""SELECT amount_minor FROM fulfillment.refund_operations
+            WHERE provider_ref=%s AND organization_id=%s AND order_id=%s AND status='pending'""",
+                                    (reference, org, order))).fetchone()
+        if not op:
+            return
+        (amount,) = op
+        await db.execute("""INSERT INTO fulfillment.payment_refunds (provider_ref,amount_minor)
+            VALUES (%s,%s) ON CONFLICT DO NOTHING""", (reference, amount))
+        stored, = await (await db.execute("""SELECT amount_minor FROM fulfillment.payment_refunds
+            WHERE provider_ref=%s""", (reference,))).fetchone()
+        if stored != amount:
+            raise ValueError("Refund provider amount mismatch")
+    if after_provider:
+        await after_provider()
+    async with pool.connection() as db:
+        await db.execute("SELECT id FROM fulfillment.orders WHERE organization_id=%s AND id=%s FOR UPDATE",
+                         (org, order))
+        updated = await db.execute("""UPDATE fulfillment.refund_operations SET status='refunded'
+            WHERE provider_ref=%s AND organization_id=%s AND order_id=%s AND status='pending'""",
+                                   (reference, org, order))
+        if updated.rowcount:
+            await events.append_event(db, org, order, "PaymentRefunded",
+                                      {"provider_ref": str(reference), "amount_minor": amount}, correlation)
+
+
+async def delivery(pool, channel, message):
+    async with message.process(requeue=True):
+        try:
+            event = json.loads(message.body)
+            if (event["kind"], event["event_type"]) == ("event", "OrderCancelled"):
+                # Cancellation effects were committed atomically with this event.
+                return
+            if (event["kind"], event["event_type"]) != ("command", "RefundPayment"):
+                raise ValueError("Unexpected compensation message")
+            correlation = message.headers["x-correlation-id"]
+            await execute(pool, UUID(event["organization_id"]), UUID(event["order_id"]),
+                          UUID(event["payload"]["provider_ref"]), correlation)
+        except (ValueError, KeyError, TypeError):
+            await events.redirect(channel, message, events.DLQ,
+                                  {**message.headers, "reason": "invalid_compensation", "original_queue": QUEUE})

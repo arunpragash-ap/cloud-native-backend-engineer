@@ -63,3 +63,29 @@ IF (SELECT count(*) FROM fulfillment.orders WHERE version=12 AND allocation_atte
 THEN RAISE EXCEPTION 'bad allocation attempt backfill'; END IF;
 END $$;
 SQL
+sql < db/013_shipping.sql
+sql <<'SQL'
+WITH capture AS (
+    INSERT INTO fulfillment.payments
+        (organization_id,order_id,attempt_version,amount_minor,currency,scenario,status)
+    SELECT organization_id,id,allocation_attempt,10,'USD','delay','captured'
+    FROM fulfillment.orders RETURNING provider_ref
+)
+INSERT INTO fulfillment.payment_refunds (provider_ref,amount_minor)
+SELECT provider_ref,10 FROM capture;
+UPDATE fulfillment.orders SET status='processing';
+INSERT INTO fulfillment.shipments (organization_id,order_id,attempt_version,warehouse_id,status)
+SELECT organization_id,order_id,attempt_version,warehouse_id,'failed' FROM fulfillment.allocation_legs;
+SQL
+sql < db/014_compensation.sql
+sql <<'SQL'
+DO $$ BEGIN
+IF (SELECT count(*) FROM fulfillment.refund_operations WHERE status='refunded' AND amount_minor=10) <> 1
+   OR (SELECT count(*) FROM fulfillment.payment_refunds) <> 1
+   OR (SELECT count(*) FROM fulfillment.outbox WHERE event_type='PaymentRefunded' AND order_version=13) <> 1
+   OR (SELECT count(*) FROM fulfillment.orders WHERE version=13 AND confirmed_payment_ref IS NOT NULL) <> 1
+   OR (SELECT count(*) FROM fulfillment.outbox WHERE event_type='SettleLegacyShipmentFailure'
+       AND routing_key='fulfillment' AND payload->>'attempt_version'='1') <> 1
+THEN RAISE EXCEPTION 'bad legacy refund backfill'; END IF;
+END $$;
+SQL
