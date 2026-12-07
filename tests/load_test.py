@@ -27,7 +27,8 @@ async def metrics_cost(db):
     runtime = pool()
     await runtime.open()
     try:
-        for _ in range(15):
+        await telemetry.sample_outbox(runtime)
+        for _ in range(20):
             start = monotonic()
             await telemetry.sample_outbox(runtime)
             timings["outbox_and_operator_metrics_ms"].append((monotonic()-start)*1000)
@@ -98,12 +99,13 @@ async def benchmark(args):
         drained = monotonic()
         rows = await (await db.execute("""SELECT
             extract(epoch FROM (r.received_at-o.created_at))*1000,
-            greatest(0,extract(epoch FROM (r.received_at-e.published_at))*1000)
+            greatest(0,extract(epoch FROM (r.received_at-e.published_at))*1000),
+            extract(epoch FROM (e.published_at-e.created_at))*1000
             FROM fulfillment.orders o JOIN fulfillment.event_receipts r ON r.order_id=o.id AND r.consumer='reservation'
             JOIN fulfillment.outbox e ON e.event_id=r.event_id
             WHERE o.organization_id=%s AND starts_with(o.external_order_id,%s)""", (ORG, prefix))).fetchall()
         [(stock, reserved, ledger_stock, ledger_reserved, holds, movements)] = await (await db.execute("""SELECT
-            i.on_hand,i.reserved,sum(m.on_hand_delta),sum(m.reserved_delta),
+            i.on_hand,i.reserved,sum(m.on_hand_delta)::bigint,sum(m.reserved_delta)::bigint,
             (SELECT count(*) FROM fulfillment.reservations WHERE sku_id=i.sku_id),
             count(*) FROM fulfillment.inventory i JOIN fulfillment.stock_movements m
                 USING (organization_id,warehouse_id,sku_id)
@@ -113,6 +115,7 @@ async def benchmark(args):
             "request_rate_per_second": round(args.orders/(submitted-started),2), "http_p95_ms": p95(request_times),
             "reservation_p95_ms": p95([float(row[0]) for row in rows]),
             "broker_to_worker_p95_ms": p95([float(row[1]) for row in rows]),
+            "outbox_to_broker_p95_ms": p95([float(row[2]) for row in rows]),
             "reservation_jobs_per_second": round(len(rows)/(drained-started),2),
             "drain_seconds_after_last_response": round(drained-submitted,3), "delivered": delivered,
             "insufficient_stock": rejected, "stored_orders": found,
