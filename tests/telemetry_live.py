@@ -22,6 +22,8 @@ async def security_and_targets():
     apis = {row[4][0] for row in socket.getaddrinfo("api", 8000, type=socket.SOCK_STREAM, family=socket.AF_INET)}
     assert len(apis) >= 2, apis
     async with httpx.AsyncClient(base_url="http://api:8000") as api:
+        rejected_credentials = await api.get("/auth/me", params={"token": "ci-secret-never-log"})
+        assert rejected_credentials.status_code == 401
         unknown = await api.post("/auth/login", json={"username": "test", "password": "test", "unknown": True})
         assert unknown.status_code == 422, unknown.text
         for header in ("x-content-type-options", "x-frame-options", "permissions-policy", "referrer-policy"):

@@ -6,6 +6,7 @@ import sys
 import httpx
 import psycopg
 
+from app.scheduling import reconcile_refunds
 from app.seed import fixture
 from tests.retry_replay import poll
 
@@ -93,7 +94,7 @@ async def verify(phase):
             await poll(db, "SELECT 1 FROM fulfillment.orders WHERE id=%s AND status=%s", (order, outcome), timeout=40)
         await sweep()
         counts = await (await db.execute("""SELECT event_type,count(*) FROM fulfillment.outbox
-            WHERE order_id=ANY(%s::uuid[]) AND starts_with(correlation_id,'scheduled-redrive:')
+            WHERE kind='command' AND order_id=ANY(%s::uuid[]) AND starts_with(correlation_id,'scheduled-redrive:')
             GROUP BY event_type""", ([expiring, delayed, created, dispatched],))).fetchall()
         assert dict(counts) == {"ExpireReservation": 1, "CompletePayment": 1, "UpdateShipment": 2}, counts
         detail = await api.get(path, headers=auth)
@@ -103,6 +104,19 @@ async def verify(phase):
             FROM fulfillment.outbox e LEFT JOIN fulfillment.failed_jobs f ON f.message_id=e.event_id
             WHERE e.order_id=%s AND e.event_type='RefundPayment'""", (broken,))).fetchall()
         assert (commands, failures) == (1, 1), (commands, failures)
+
+        # Exercise the real sweep using a rolled-back fixture and PostgreSQL's fixed transaction clock.
+        async with db.transaction(force_rollback=True):
+            for attempt, expected in enumerate((4, 8, 16, 32, 60, 60)):
+                await db.execute("""UPDATE fulfillment.refund_operations
+                    SET status='pending',reconcile_after=now()-make_interval(secs => %s) WHERE provider_ref=%s""",
+                    (attempt + 1, capture))
+                await reconcile_refunds(db)
+                [(minutes,)] = await (await db.execute("""SELECT extract(epoch FROM reconcile_after-now())/60
+                    FROM fulfillment.refund_operations WHERE provider_ref=%s""", (capture,))).fetchall()
+                assert minutes == expected, (attempt, minutes)
+                await db.execute("""UPDATE fulfillment.outbox SET published_at=now()
+                    WHERE order_id=%s AND event_type='RefundPayment' AND published_at IS NULL""", (broken,))
 
         await db.execute("UPDATE fulfillment.payment_refunds SET amount_minor=100 WHERE provider_ref=%s", (capture,))
         response = await api.post(f"/organizations/{ORG}/failed-jobs/{failed_job}/replay", headers=auth)

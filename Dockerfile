@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir -r requirements.txt && useradd --create-home fulf
 COPY app app
 COPY db db
 USER fulfillment
-CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
