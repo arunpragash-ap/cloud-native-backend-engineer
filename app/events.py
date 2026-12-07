@@ -88,10 +88,15 @@ async def publish_one(pool, channel, *, after_confirm=None):
     token = uuid4()
     async with pool.connection() as db, db.cursor(row_factory=dict_row) as cur:
         await cur.execute("""WITH candidate AS (
-            SELECT event_id FROM fulfillment.outbox WHERE published_at IS NULL
-            AND (lease_until IS NULL OR lease_until<=now())
-            ORDER BY created_at,order_version NULLS LAST,event_id
-            LIMIT 1 FOR UPDATE SKIP LOCKED)
+            SELECT pending.event_id FROM fulfillment.outbox pending
+            WHERE pending.published_at IS NULL AND (pending.lease_until IS NULL OR pending.lease_until<=now())
+            AND (pending.kind='command' OR NOT EXISTS (
+                SELECT 1 FROM fulfillment.outbox prior
+                WHERE prior.kind='event' AND prior.order_id=pending.order_id
+                AND prior.order_version<pending.order_version AND prior.published_at IS NULL
+            ))
+            ORDER BY pending.created_at,pending.order_version NULLS LAST,pending.event_id
+            LIMIT 1 FOR UPDATE OF pending SKIP LOCKED)
             UPDATE fulfillment.outbox o SET lease_token=%s,lease_until=now()+interval '10 seconds'
             FROM candidate c WHERE o.event_id=c.event_id RETURNING o.*""", (token,))
         row = await cur.fetchone()
