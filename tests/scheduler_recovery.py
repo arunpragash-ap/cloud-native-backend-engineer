@@ -137,7 +137,7 @@ async def verify(db, api):
         refunds = await poll(db, """SELECT r.status,(SELECT count(*) FROM fulfillment.payment_refunds p
             WHERE p.provider_ref=r.provider_ref), (SELECT count(*) FROM fulfillment.outbox e
             WHERE e.order_id=r.order_id AND e.event_type='RefundPayment'
-                AND e.business_key LIKE r.provider_ref::text || ':%')
+                AND starts_with(e.business_key,r.provider_ref::text || ':'))
             FROM fulfillment.refund_operations r JOIN fulfillment.orders o ON o.id=r.order_id
             WHERE o.external_order_id='demo-reconciliation-refund' AND r.status='refunded'""", (), timeout=30)
         assert refunds == [("refunded", 1, 1)], refunds
